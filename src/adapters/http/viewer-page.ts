@@ -1,52 +1,654 @@
-import { escapeHtml } from "../../domain/html.js";
-import type { DocumentWarning, DomainError } from "../../domain/types.js";
+import type { AtlasDocumentItem, ContextAtlasSnapshot } from "../../app/context-service.js";
+import { escapeHtml, serializeJsonForScript } from "../../domain/html.js";
+import {
+  type AtlasDiagnostic,
+  type AtlasEdge,
+  type BacklinkEntry,
+  type DocumentCategory,
+  type DocumentWarning,
+  type DomainError,
+  type PositionedEntity,
+  type TocEntry,
+  DOCUMENT_CATEGORIES,
+  DOCUMENT_STATUSES,
+} from "../../domain/types.js";
+
+export type AtlasViewMode = "context" | "logical" | "physical";
+export type AtlasDetailTab = "spec" | "backlinks" | "diagnostics";
 
 export interface ViewerPageInput {
   readonly title: string;
   readonly docsDir: string;
-  readonly fragment?: string;
+  readonly snapshot?: ContextAtlasSnapshot;
   readonly warnings?: readonly DocumentWarning[];
   readonly error?: DomainError;
+  readonly initialMode?: AtlasViewMode;
+  readonly initialTab?: AtlasDetailTab;
 }
 
+const INDEX_GROUPS: ReadonlyArray<{
+  readonly id: string;
+  readonly label: string;
+  readonly categories: readonly DocumentCategory[];
+}> = [
+  { id: "spec", label: "仕様", categories: ["spec"] },
+  { id: "skill", label: "Skills", categories: ["skill"] },
+  { id: "decision", label: "決定", categories: ["decision"] },
+  { id: "design", label: "設計・ガイド", categories: ["architecture", "guide", "reference", "note"] },
+];
+
+const CATEGORY_LABELS: Readonly<Record<DocumentCategory, string>> = {
+  spec: "仕様",
+  skill: "Skill",
+  decision: "決定",
+  architecture: "アーキテクチャ",
+  guide: "ガイド",
+  reference: "リファレンス",
+  note: "メモ",
+};
+
 /**
- * Wraps the T3 documents fragment in a standalone page: it defines the T3 theme variables for light and dark mode,
- * adds a theme toggle, and swaps in fresh content whenever `/api/events` reports a change.
+ * Renders the standalone 3-pane Context Atlas viewer page:
+ * - Left pane: grouped context index (`仕様`, `Skills`, `決定`, `設計・ガイド`), scope & category filters, status bar
+ * - Center pane: `dynamic-er` interactive ER canvas with hover-driven table detail dock, mode switcher, and node dragging
+ * - Right pane: Context detail panel (`仕様`, `バックリンク`, `検査` tabs), raw Markdown toggle, and ER focus link
+ * - Modal: `+ 仕様を追加` / live Markdown editor posting to `POST /api/documents`
  */
 export function renderViewerPage(input: ViewerPageInput): string {
+  const mode: AtlasViewMode = input.initialMode ?? "context";
+  const tab: AtlasDetailTab = input.initialTab ?? "spec";
+  const snapshot = input.snapshot;
+  const warnings = input.warnings ?? snapshot?.warnings ?? [];
   const alerts = [
     input.error === undefined ? "" : renderError(input.error),
-    input.warnings !== undefined && input.warnings.length > 0 ? renderWarnings(input.warnings) : "",
+    warnings.length > 0 ? renderWarnings(warnings) : "",
   ]
     .filter((part) => part !== "")
     .join("\n");
+
+  const payload = {
+    title: input.title,
+    docsDir: input.docsDir,
+    initialMode: mode,
+    initialTab: tab,
+    snapshot: snapshot ?? emptySnapshot(input.title, warnings),
+  };
+
+  const activeDoc = resolveActiveDocument(payload.snapshot);
+  const activeEntity = resolveActiveEntity(payload.snapshot, activeDoc);
+
   return [
     "<!doctype html>",
-    '<html lang="en">',
+    '<html lang="ja">',
     "<head>",
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    '<meta name="color-scheme" content="light dark">',
+    '<meta name="color-scheme" content="dark light">',
     `<title>${escapeHtml(input.title)}</title>`,
     `<script>${THEME_BOOTSTRAP}</script>`,
-    `<style>${VIEWER_CSS}</style>`,
+    `<style>${ATLAS_CSS}</style>`,
     "</head>",
     "<body>",
-    '<div class="viewer">',
-    '<header class="viewer-bar">',
-    `<div class="viewer-brand"><strong>${escapeHtml(input.title)}</strong><span class="viewer-dir" title="${escapeHtml(input.docsDir)}">${escapeHtml(input.docsDir)}</span></div>`,
-    '<div class="viewer-actions">',
-    '<span class="viewer-live" data-viewer-live data-state="off">Connecting…</span>',
-    '<button type="button" class="viewer-theme" data-viewer-theme aria-label="Toggle dark mode">Theme</button>',
-    "</div>",
-    "</header>",
+    `<div class="atlas-app" data-cm-root data-atlas-root data-atlas-mode="${mode}" data-atlas-tab="${tab}">`,
+    renderTopBar(input.title, input.docsDir),
     `<div data-viewer-alert>${alerts}</div>`,
-    input.fragment ?? '<div class="cm" data-cm-root></div>',
+    '<div class="atlas-workspace">',
+    renderLeftPane(payload.snapshot, activeDoc),
+    renderCenterPane(payload.snapshot, mode, activeEntity),
+    renderRightPane(payload.snapshot, activeDoc, activeEntity, tab),
     "</div>",
-    `<script>${VIEWER_SCRIPT}</script>`,
+    renderEditorModal(),
+    `<script type="application/json" data-atlas-state>${serializeJsonForScript(payload)}</script>`,
+    "</div>",
+    `<script>${ATLAS_SCRIPT}</script>`,
     "</body>",
     "</html>",
     "",
+  ].join("\n");
+}
+
+function emptySnapshot(title: string, warnings: readonly DocumentWarning[]): ContextAtlasSnapshot {
+  return {
+    title,
+    documents: [],
+    atlas: {
+      entities: [],
+      edges: [],
+      backlinksByDoc: {},
+      connectedDocIds: [],
+      diagnostics: [],
+      canvas: { width: 680, height: 400 },
+    },
+    warnings,
+    selectedId: null,
+    selectedEntity: null,
+  };
+}
+
+function resolveActiveDocument(snapshot: ContextAtlasSnapshot): AtlasDocumentItem | undefined {
+  if (snapshot.selectedId !== null) {
+    const found = snapshot.documents.find((item) => item.document.id === snapshot.selectedId);
+    if (found !== undefined) {
+      return found;
+    }
+  }
+  return snapshot.documents[0];
+}
+
+function resolveActiveEntity(
+  snapshot: ContextAtlasSnapshot,
+  activeDoc: AtlasDocumentItem | undefined,
+): PositionedEntity | undefined {
+  if (snapshot.selectedEntity !== null) {
+    const found = snapshot.atlas.entities.find((entity) => entity.name === snapshot.selectedEntity);
+    if (found !== undefined) {
+      return found;
+    }
+  }
+  if (activeDoc !== undefined) {
+    return snapshot.atlas.entities.find((entity) => entity.docId === activeDoc.document.id);
+  }
+  return snapshot.atlas.entities[0];
+}
+
+function renderTopBar(title: string, docsDir: string): string {
+  return [
+    '<header class="atlas-topbar">',
+    '<div class="atlas-brand">',
+    '<span class="atlas-logo" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4M17.5 10v4M6.5 10v7.5h7.5"/></svg></span>',
+    `<strong class="atlas-brand-title">${escapeHtml(title)}</strong>`,
+    `<span class="atlas-dir" title="${escapeHtml(docsDir)}">${escapeHtml(docsDir)}</span>`,
+    "</div>",
+    '<div class="atlas-search-wrap">',
+    '<input class="atlas-search" type="search" placeholder="仕様、skill、決定、ER要素を検索" aria-label="仕様、skill、決定、ER要素を検索" autocomplete="off" data-cm-search>',
+    "</div>",
+    '<div class="atlas-topbar-actions">',
+    '<button type="button" class="atlas-btn atlas-btn-primary" data-atlas-open-modal>+ 仕様を追加</button>',
+    '<button type="button" class="atlas-btn" data-atlas-refresh aria-label="再読み込み">更新</button>',
+    '<button type="button" class="atlas-btn" data-viewer-theme aria-label="テーマ切替">Light</button>',
+    '<span class="atlas-live" data-viewer-live data-state="off">接続中…</span>',
+    "</div>",
+    "</header>",
+  ].join("\n");
+}
+
+function renderLeftPane(snapshot: ContextAtlasSnapshot, activeDoc: AtlasDocumentItem | undefined): string {
+  const connectedSet = new Set<string>(snapshot.atlas.connectedDocIds);
+  const categoryOptions = DOCUMENT_CATEGORIES.map(
+    (category) => `<option value="${category}">${escapeHtml(CATEGORY_LABELS[category])}</option>`,
+  ).join("");
+
+  const groupsHtml = INDEX_GROUPS.map((group) => {
+    const items = snapshot.documents.filter((item) => group.categories.includes(item.document.category));
+    const listItems = items
+      .map((item) => {
+        const id = escapeHtml(item.document.id);
+        const selected = activeDoc?.document.id === item.document.id;
+        const isEr = connectedSet.has(item.document.id);
+        const backlinks = item.backlinks.length;
+        const badges = [
+          isEr ? '<span class="atlas-pill atlas-pill-er">ER</span>' : "",
+          backlinks > 0 ? `<span class="atlas-pill atlas-pill-ref" title="バックリンク ${backlinks}件">↩ ${backlinks}</span>` : "",
+        ]
+          .filter((part) => part !== "")
+          .join("");
+        return [
+          `<li data-cm-item="${id}">`,
+          `<button type="button" class="atlas-index-item" aria-current="${selected}" data-cm-select="${id}">`,
+          `<span class="atlas-index-item-title">${escapeHtml(item.document.title)}</span>`,
+          `<span class="atlas-index-item-badges">${badges}</span>`,
+          "</button>",
+          "</li>",
+        ].join("");
+      })
+      .join("\n");
+    return [
+      `<section class="atlas-group" data-atlas-group="${group.id}"${items.length === 0 ? " hidden" : ""}>`,
+      `<header class="atlas-group-head"><span>${escapeHtml(group.label)}</span><span class="atlas-group-count" data-atlas-group-count="${group.id}">${items.length}</span></header>`,
+      `<ul role="list">${listItems}</ul>`,
+      "</section>",
+    ].join("\n");
+  }).join("\n");
+
+  const orphanCount = snapshot.atlas.diagnostics.filter((d) => d.kind === "orphan_document").length;
+  const issueCount = snapshot.atlas.diagnostics.length;
+  const diagLabel =
+    orphanCount > 0
+      ? `孤立文書 ${orphanCount}件`
+      : issueCount > 0
+        ? `問題 ${issueCount}件`
+        : "問題なし";
+  const diagState = issueCount > 0 ? "warn" : "ok";
+
+  return [
+    '<aside class="atlas-pane atlas-sidebar" aria-label="コンテキスト索引">',
+    '<div class="atlas-sidebar-controls">',
+    '<div class="atlas-segmented" role="group" aria-label="表示範囲">',
+    '<button type="button" class="atlas-seg-btn is-active" data-atlas-scope="all" aria-pressed="true">すべて</button>',
+    '<button type="button" class="atlas-seg-btn" data-atlas-scope="er" aria-pressed="false">ERと接続</button>',
+    "</div>",
+    `<select class="atlas-select" aria-label="カテゴリで絞り込み" data-cm-filter="category"><option value="">すべてのカテゴリ</option>${categoryOptions}</select>`,
+    "</div>",
+    `<div class="atlas-index-scroll" data-atlas-index>${groupsHtml}<p class="atlas-empty-inline"${snapshot.documents.length > 0 ? " hidden" : ""} data-atlas-index-empty>一致する文書がありません。</p></div>`,
+    '<footer class="atlas-sidebar-footer">',
+    '<span class="atlas-status-dot" data-atlas-index-status data-state="ok">索引は最新</span>',
+    `<button type="button" class="atlas-diag-chip" data-atlas-diag-summary data-state="${diagState}">${escapeHtml(diagLabel)}</button>`,
+    '<span class="atlas-updated-at" data-atlas-updated-at>今更新</span>',
+    "</footer>",
+    "</aside>",
+  ].join("\n");
+}
+
+function renderCenterPane(
+  snapshot: ContextAtlasSnapshot,
+  mode: AtlasViewMode,
+  activeEntity: PositionedEntity | undefined,
+): string {
+  const { atlas } = snapshot;
+  const byName = new Map(atlas.entities.map((entity) => [entity.name, entity]));
+  const edgesSvg = atlas.edges
+    .map((edge) => renderCanvasEdgeSvg(edge, byName))
+    .filter((part) => part !== "")
+    .join("\n");
+  const nodesHtml = atlas.entities
+    .map((entity) => renderCanvasNodeHtml(entity, mode, activeEntity?.name === entity.name))
+    .join("\n");
+
+  const modeBtn = (value: AtlasViewMode, label: string): string =>
+    `<button type="button" class="atlas-seg-btn${mode === value ? " is-active" : ""}" data-atlas-mode="${value}" aria-pressed="${mode === value}">${label}</button>`;
+
+  const canvasBody =
+    atlas.entities.length === 0
+      ? [
+          '<div class="atlas-canvas-empty" data-atlas-canvas-empty>',
+          '<p class="atlas-canvas-empty-title">ERエンティティがまだ定義されていません</p>',
+          '<p class="atlas-canvas-empty-desc">任意の仕様ドキュメント内に <code>```er</code> JSONブロックを追加すると、リレーション図とホバー詳細が自動生成されます。</p>',
+          '<button type="button" class="atlas-btn atlas-btn-primary" data-atlas-open-modal>+ 仕様を追加</button>',
+          "</div>",
+        ].join("\n")
+      : [
+          `<div class="atlas-stage" data-atlas-stage style="width:${atlas.canvas.width}px;height:${atlas.canvas.height}px">`,
+          `<svg class="atlas-er-edges" data-atlas-edges viewBox="0 0 ${atlas.canvas.width} ${atlas.canvas.height}" width="${atlas.canvas.width}" height="${atlas.canvas.height}" aria-hidden="true">${edgesSvg}</svg>`,
+          `<div class="atlas-er-nodes" data-atlas-nodes>${nodesHtml}</div>`,
+          "</div>",
+        ].join("\n");
+
+  const initialDock = renderHoverDockHtml(snapshot, activeEntity, mode, false, activeEntity !== undefined);
+
+  return [
+    '<main class="atlas-pane atlas-canvas-pane" aria-label="dynamic-er キャンバス">',
+    '<div class="atlas-pane-head">',
+    '<div class="atlas-canvas-title">',
+    '<span class="atlas-mono-badge">dynamic-er</span>',
+    '<span class="atlas-hint">テーブルに hover で詳細表示・クリックで右パネルに固定</span>',
+    "</div>",
+    '<div class="atlas-canvas-controls">',
+    `<div class="atlas-segmented" role="group" aria-label="ER表示モード">${modeBtn("context", "コンテキスト")}${modeBtn("logical", "論理")}${modeBtn("physical", "物理")}</div>`,
+    '<button type="button" class="atlas-btn atlas-btn-sm" data-atlas-reset-layout>レイアウト初期化</button>',
+    "</div>",
+    "</div>",
+    `<div class="atlas-canvas-viewport" data-atlas-canvas>${canvasBody}</div>`,
+    `<section class="atlas-hover-dock" aria-live="polite" data-atlas-hover-dock${activeEntity !== undefined ? ` data-atlas-dock-entity="${escapeHtml(activeEntity.name)}"` : ""}>${initialDock}</section>`,
+    "</main>",
+  ].join("\n");
+}
+
+function renderCanvasEdgeSvg(edge: AtlasEdge, byName: ReadonlyMap<string, PositionedEntity>): string {
+  const from = byName.get(edge.from);
+  const to = byName.get(edge.to);
+  if (from === undefined || to === undefined) {
+    return "";
+  }
+  const rightFlow = from.x + from.width / 2 <= to.x + to.width / 2;
+  const x1 = rightFlow ? from.x + from.width : from.x;
+  const y1 = from.y + Math.round(from.height / 2);
+  const x2 = rightFlow ? to.x : to.x + to.width;
+  const y2 = to.y + Math.round(to.height / 2);
+  const dx = Math.max(44, Math.abs(x2 - x1) * 0.45);
+  const c1x = rightFlow ? x1 + dx : x1 - dx;
+  const c2x = rightFlow ? x2 - dx : x2 + dx;
+  const midX = Math.round((x1 + x2) / 2);
+  const midY = Math.round((y1 + y2) / 2) - 8;
+  const label = edge.cardinality !== undefined ? `${edge.label} (${edge.cardinality})` : edge.label;
+
+  return [
+    `<g class="atlas-edge${edge.broken ? " is-broken" : ""}" data-atlas-edge="${escapeHtml(edge.id)}" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}">`,
+    `<path d="M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}" fill="none" />`,
+    `<circle cx="${x2}" cy="${y2}" r="4" />`,
+    `<text x="${midX}" y="${midY}" text-anchor="middle">${escapeHtml(label)}</text>`,
+    "</g>",
+  ].join("");
+}
+
+function renderCanvasNodeHtml(entity: PositionedEntity, mode: AtlasViewMode, selected: boolean): string {
+  const titleText = mode === "logical" && entity.logicalName !== undefined ? entity.logicalName : entity.name;
+  const subtitleText =
+    mode === "logical" && entity.logicalName !== undefined
+      ? entity.name
+      : entity.logicalName ?? entity.summary ?? "";
+  const previewFields = entity.fields.slice(0, 4);
+  const rowsHtml = previewFields
+    .map((field) => {
+      const keyBadge =
+        field.key === "pk"
+          ? '<span class="atlas-key atlas-key-pk">PK</span>'
+          : field.key === "fk"
+            ? '<span class="atlas-key atlas-key-fk">FK</span>'
+            : '<span class="atlas-key atlas-key-none">·</span>';
+      const fieldLabel = mode === "logical" && field.logicalName !== undefined ? field.logicalName : field.name;
+      const rightCol = mode === "context" ? field.description ?? field.logicalName ?? field.type : field.type;
+      return `<li class="atlas-node-field">${keyBadge}<span class="atlas-node-fname">${escapeHtml(fieldLabel)}</span><span class="atlas-node-ftype">${escapeHtml(rightCol)}</span></li>`;
+    })
+    .join("");
+  const moreHtml =
+    entity.fields.length > 4
+      ? `<div class="atlas-node-more">+${entity.fields.length - 4} fields</div>`
+      : "";
+
+  return [
+    `<div class="atlas-er-node${selected ? " is-selected" : ""}" tabindex="0" role="button" data-atlas-entity="${escapeHtml(entity.name)}" data-atlas-doc="${escapeHtml(entity.docId)}" style="left:${entity.x}px;top:${entity.y}px;width:${entity.width}px">`,
+    '<div class="atlas-node-head">',
+    `<span class="atlas-node-title">${escapeHtml(titleText)}</span>`,
+    `<span class="atlas-kind atlas-kind-${escapeHtml(entity.kind)}">${escapeHtml(entity.kind)}</span>`,
+    "</div>",
+    subtitleText !== "" ? `<div class="atlas-node-sub">${escapeHtml(subtitleText)}</div>` : "",
+    `<ul class="atlas-node-fields" role="list">${rowsHtml}</ul>`,
+    moreHtml,
+    "</div>",
+  ]
+    .filter((part) => part !== "")
+    .join("");
+}
+
+function renderHoverDockHtml(
+  snapshot: ContextAtlasSnapshot,
+  entity: PositionedEntity | undefined,
+  mode: AtlasViewMode,
+  isHovering: boolean,
+  isPinned: boolean,
+): string {
+  if (entity === undefined) {
+    return '<div class="atlas-dock-empty">ERテーブルにホバーすると詳細（カラム定義・リレーション・参照文書）が表示されます。</div>';
+  }
+  const owner = snapshot.documents.find((item) => item.document.id === entity.docId);
+  const outgoing = snapshot.atlas.edges.filter((edge) => edge.from === entity.name);
+  const incoming = snapshot.atlas.edges.filter((edge) => !edge.broken && edge.to === entity.name);
+  const stateLabel = isHovering ? "ホバー中" : isPinned ? "固定中" : "選択中";
+  const stateClass = isHovering ? "is-hover" : "is-pinned";
+
+  let tableHead: string;
+  let tableRows: string;
+  if (mode === "logical") {
+    tableHead = "<tr><th>Key</th><th>論理名</th><th>型</th><th>説明</th></tr>";
+    tableRows = entity.fields
+      .map(
+        (field) =>
+          `<tr><td>${renderKeyPill(field.key)}</td><td><strong>${escapeHtml(field.logicalName ?? field.name)}</strong></td><td><code>${escapeHtml(field.type)}</code></td><td>${escapeHtml(field.description ?? field.references ?? "—")}</td></tr>`,
+      )
+      .join("");
+  } else if (mode === "physical") {
+    tableHead = "<tr><th>Key</th><th>カラム名</th><th>物理型</th><th>NULL</th><th>参照先</th></tr>";
+    tableRows = entity.fields
+      .map(
+        (field) =>
+          `<tr><td>${renderKeyPill(field.key)}</td><td><code>${escapeHtml(field.name)}</code></td><td><code>${escapeHtml(field.type)}</code></td><td>${field.nullable === false ? "NOT NULL" : field.nullable === true ? "NULL" : "—"}</td><td>${field.references !== undefined ? `<code>${escapeHtml(field.references)}</code>` : "—"}</td></tr>`,
+      )
+      .join("");
+  } else {
+    tableHead = "<tr><th>Key</th><th>フィールド</th><th>役割・概要</th></tr>";
+    tableRows = entity.fields
+      .map(
+        (field) =>
+          `<tr><td>${renderKeyPill(field.key)}</td><td><code>${escapeHtml(field.name)}</code></td><td>${escapeHtml(field.description ?? field.logicalName ?? field.type)}</td></tr>`,
+      )
+      .join("");
+  }
+
+  const relItems = [
+    ...outgoing.map(
+      (edge) =>
+        `<li class="atlas-dock-rel${edge.broken ? " is-broken" : ""}">→ <code>${escapeHtml(edge.to)}</code> <span>${escapeHtml(edge.label)}${edge.cardinality !== undefined ? ` (${escapeHtml(edge.cardinality)})` : ""}${edge.broken ? " [未定義]" : ""}</span></li>`,
+    ),
+    ...incoming.map(
+      (edge) =>
+        `<li class="atlas-dock-rel">← <code>${escapeHtml(edge.from)}</code> <span>${escapeHtml(edge.label)}${edge.cardinality !== undefined ? ` (${escapeHtml(edge.cardinality)})` : ""}</span></li>`,
+    ),
+  ];
+
+  const ownerMeta =
+    owner !== undefined
+      ? `<div class="atlas-dock-docmeta"><strong>${escapeHtml(owner.document.title)}</strong>${owner.document.summary !== "" ? ` — ${escapeHtml(owner.document.summary)}` : ""} <span class="atlas-pill atlas-pill-ref">バックリンク ${owner.backlinks.length}件</span></div>`
+      : "";
+
+  return [
+    '<div class="atlas-dock-header">',
+    '<div class="atlas-dock-title-group">',
+    `<strong class="atlas-dock-name">${escapeHtml(entity.name)}</strong>`,
+    entity.logicalName !== undefined ? `<span class="atlas-dock-logical">${escapeHtml(entity.logicalName)}</span>` : "",
+    `<span class="atlas-kind atlas-kind-${escapeHtml(entity.kind)}">${escapeHtml(entity.kind)}</span>`,
+    `<span class="atlas-dock-state ${stateClass}">${stateLabel}</span>`,
+    "</div>",
+    `<span class="atlas-dock-path">docs/context/${escapeHtml(entity.docId)}.md</span>`,
+    "</div>",
+    entity.summary !== undefined ? `<p class="atlas-dock-summary">${escapeHtml(entity.summary)}</p>` : "",
+    '<div class="atlas-dock-body">',
+    entity.fields.length > 0
+      ? `<div class="atlas-dock-table-wrap"><table class="atlas-dock-table"><thead>${tableHead}</thead><tbody>${tableRows}</tbody></table></div>`
+      : '<p class="atlas-empty-inline">フィールド定義はありません。</p>',
+    '<div class="atlas-dock-side">',
+    relItems.length > 0
+      ? `<div class="atlas-dock-section-title">リレーション (${relItems.length})</div><ul class="atlas-dock-rels" role="list">${relItems.join("")}</ul>`
+      : '<div class="atlas-dock-section-title">リレーション (0)</div><p class="atlas-empty-inline">接続されたリレーションはありません。</p>',
+    ownerMeta,
+    "</div>",
+    "</div>",
+  ]
+    .filter((part) => part !== "")
+    .join("\n");
+}
+
+function renderKeyPill(key: string): string {
+  if (key === "pk") return '<span class="atlas-key atlas-key-pk">PK</span>';
+  if (key === "fk") return '<span class="atlas-key atlas-key-fk">FK</span>';
+  return '<span class="atlas-key atlas-key-none">—</span>';
+}
+
+function renderRightPane(
+  snapshot: ContextAtlasSnapshot,
+  activeDoc: AtlasDocumentItem | undefined,
+  activeEntity: PositionedEntity | undefined,
+  tab: AtlasDetailTab,
+): string {
+  const docTitle = activeDoc?.document.title ?? "ドキュメント未選択";
+  const docPath = activeDoc !== undefined ? `docs/context/${activeDoc.document.id}.md` : "docs/context/";
+  const backlinkCount = activeDoc?.backlinks.length ?? 0;
+  const diagCount = snapshot.atlas.diagnostics.length;
+
+  const articlesHtml = snapshot.documents
+    .map((item) => renderDocumentArticle(item, item.document.id === activeDoc?.document.id))
+    .join("\n");
+
+  const backlinksHtml = renderBacklinksList(activeDoc?.backlinks ?? []);
+  const diagnosticsHtml = renderDiagnosticsList(snapshot.atlas.diagnostics);
+
+  const primaryEntityForDoc =
+    activeDoc !== undefined
+      ? snapshot.atlas.entities.find((e) => e.docId === activeDoc.document.id)
+      : activeEntity;
+  const footerMap =
+    activeDoc === undefined
+      ? "ドキュメントなし"
+      : primaryEntityForDoc !== undefined
+        ? `${primaryEntityForDoc.name} → docs/context/${activeDoc.document.id}.md`
+        : `docs/context/${activeDoc.document.id}.md`;
+
+  const tabBtn = (value: AtlasDetailTab, label: string, count?: number): string =>
+    `<button type="button" role="tab" class="atlas-tab${tab === value ? " is-active" : ""}" aria-selected="${tab === value}" data-atlas-tab="${value}">${label}${count !== undefined ? `<span class="atlas-tab-count" data-atlas-tab-count="${value}">${count}</span>` : ""}</button>`;
+
+  return [
+    '<aside class="atlas-pane atlas-detail" aria-label="コンテキスト詳細">',
+    '<header class="atlas-detail-head">',
+    '<div class="atlas-detail-title-row">',
+    `<h1 class="atlas-detail-title" data-atlas-detail-title>${escapeHtml(docTitle)}</h1>`,
+    '<span class="atlas-pin-badge" data-atlas-pin-badge hidden>固定中</span>',
+    '<div class="atlas-detail-actions">',
+    '<button type="button" class="atlas-icon-btn" data-atlas-toggle-raw aria-pressed="false" title="Raw Markdown切替">&lt;/&gt;</button>',
+    `<button type="button" class="atlas-icon-btn" data-atlas-edit-doc${activeDoc === undefined ? " disabled" : ""} title="Markdownを編集">編集</button>`,
+    '<button type="button" class="atlas-icon-btn" data-atlas-unpin title="固定解除">×</button>',
+    "</div>",
+    "</div>",
+    `<div class="atlas-detail-path" data-atlas-detail-path>${escapeHtml(docPath)}</div>`,
+    "</header>",
+    '<div class="atlas-tabs" role="tablist" aria-label="詳細タブ">',
+    tabBtn("spec", "仕様"),
+    tabBtn("backlinks", "バックリンク", backlinkCount),
+    tabBtn("diagnostics", "検査", diagCount),
+    "</div>",
+    '<div class="atlas-detail-body">',
+    `<div class="atlas-tab-panel" data-atlas-panel="spec"${tab !== "spec" ? " hidden" : ""}>`,
+    `<div class="atlas-docs-container" data-atlas-docs>${articlesHtml}${snapshot.documents.length === 0 ? '<p class="atlas-empty-inline">表示するドキュメントがありません。</p>' : ""}</div>`,
+    `<pre class="atlas-raw" hidden data-atlas-raw-view><code>${escapeHtml(activeDoc?.rawMarkdown ?? "")}</code></pre>`,
+    "</div>",
+    `<div class="atlas-tab-panel" data-atlas-panel="backlinks"${tab !== "backlinks" ? " hidden" : ""} data-atlas-backlinks-list>${backlinksHtml}</div>`,
+    `<div class="atlas-tab-panel" data-atlas-panel="diagnostics"${tab !== "diagnostics" ? " hidden" : ""} data-atlas-diagnostics-list>${diagnosticsHtml}</div>`,
+    "</div>",
+    '<footer class="atlas-detail-footer">',
+    `<span class="atlas-footer-map" data-atlas-footer-map>${escapeHtml(footerMap)}</span>`,
+    `<button type="button" class="atlas-btn atlas-btn-sm atlas-btn-accent" data-atlas-focus-entity${primaryEntityForDoc === undefined ? " disabled" : ""}>ER要素と開く</button>`,
+    "</footer>",
+    "</aside>",
+  ].join("\n");
+}
+
+function renderDocumentArticle(item: AtlasDocumentItem, selected: boolean): string {
+  const { document, html, toc } = item;
+  const anchorPrefix = `${document.id}--`;
+  const badges = [
+    `<span class="atlas-pill">${escapeHtml(CATEGORY_LABELS[document.category])}</span>`,
+    `<span class="atlas-pill">${escapeHtml(document.status)}</span>`,
+    ...document.tags.map((tag) => `<span class="atlas-pill">#${escapeHtml(tag)}</span>`),
+  ].join("");
+  const tocHtml = renderToc(toc, anchorPrefix);
+  return [
+    `<article class="cm-doc" data-cm-doc="${escapeHtml(document.id)}"${selected ? "" : " hidden"}>`,
+    '<header class="cm-doc-header">',
+    document.summary === "" ? "" : `<p class="cm-doc-summary">${escapeHtml(document.summary)}</p>`,
+    `<div class="cm-badges">${badges}</div>`,
+    `<p class="cm-doc-meta">${escapeHtml(document.id)} · Updated ${escapeHtml(document.updatedAt.slice(0, 10))}</p>`,
+    "</header>",
+    tocHtml,
+    `<div class="cm-body">\n${html}\n</div>`,
+    "</article>",
+  ]
+    .filter((part) => part !== "")
+    .join("\n");
+}
+
+function renderToc(toc: readonly TocEntry[], anchorPrefix: string): string {
+  if (toc.length < 2) {
+    return "";
+  }
+  const minDepth = Math.min(...toc.map((entry) => entry.depth));
+  const items = toc
+    .map(
+      (entry) =>
+        `<li class="cm-toc-l${entry.depth - minDepth}"><a href="#${escapeHtml(anchorPrefix + entry.anchor)}" data-cm-toc>${escapeHtml(entry.text)}</a></li>`,
+    )
+    .join("");
+  return `<nav class="cm-toc" aria-label="目次"><p class="cm-toc-title">目次</p><ul role="list">${items}</ul></nav>`;
+}
+
+function renderBacklinksList(backlinks: readonly BacklinkEntry[]): string {
+  if (backlinks.length === 0) {
+    return '<p class="atlas-empty-inline">この文書を参照しているバックリンクはありません。</p>';
+  }
+  const items = backlinks
+    .map((entry) => {
+      const badge =
+        entry.reason === "er_relation"
+          ? '<span class="atlas-pill atlas-pill-er">ER参照</span>'
+          : '<span class="atlas-pill atlas-pill-wiki">Wikiリンク</span>';
+      return [
+        "<li>",
+        `<button type="button" class="atlas-link-card" data-atlas-backlink-doc="${escapeHtml(entry.sourceDocId)}">`,
+        `<div class="atlas-link-card-head"><strong>${escapeHtml(entry.sourceTitle)}</strong>${badge}</div>`,
+        `<div class="atlas-link-card-sub"><code>${escapeHtml(entry.sourceDocId)}.md</code> · ${escapeHtml(entry.detail)}</div>`,
+        "</button>",
+        "</li>",
+      ].join("");
+    })
+    .join("\n");
+  return `<ul class="atlas-card-list" role="list">${items}</ul>`;
+}
+
+function renderDiagnosticsList(diagnostics: readonly AtlasDiagnostic[]): string {
+  if (diagnostics.length === 0) {
+    return '<div class="atlas-diag-ok">孤立文書・リンク切れ・破損ファイルはありません。</div>';
+  }
+  const kindLabels: Readonly<Record<AtlasDiagnostic["kind"], string>> = {
+    orphan_document: "孤立文書",
+    broken_wiki_link: "Wikiリンク切れ",
+    broken_relation: "ER参照切れ",
+    invalid_filename: "不正ファイル名",
+    invalid_document: "不正ドキュメント",
+  };
+  const items = diagnostics
+    .map((diag) => {
+      const sevClass = diag.severity === "error" ? "atlas-sev-error" : "atlas-sev-warn";
+      const sevLabel = diag.severity === "error" ? "エラー" : "警告";
+      const targetAttr = diag.docId !== undefined ? ` data-atlas-diag-doc="${escapeHtml(diag.docId)}"` : "";
+      const tagOpen = diag.docId !== undefined ? `<button type="button" class="atlas-link-card"${targetAttr}>` : '<div class="atlas-link-card is-static">';
+      const tagClose = diag.docId !== undefined ? "</button>" : "</div>";
+      return [
+        "<li>",
+        tagOpen,
+        `<div class="atlas-link-card-head"><span class="atlas-sev ${sevClass}">${sevLabel}</span><strong>${escapeHtml(kindLabels[diag.kind])}</strong>${diag.file !== undefined ? `<code>${escapeHtml(diag.file)}</code>` : ""}</div>`,
+        `<div class="atlas-link-card-sub">${escapeHtml(diag.message)}</div>`,
+        tagClose,
+        "</li>",
+      ].join("");
+    })
+    .join("\n");
+  return `<ul class="atlas-card-list" role="list">${items}</ul>`;
+}
+
+function renderEditorModal(): string {
+  const categoryOptions = DOCUMENT_CATEGORIES.map(
+    (category) => `<option value="${category}"${category === "spec" ? " selected" : ""}>${escapeHtml(CATEGORY_LABELS[category])} (${category})</option>`,
+  ).join("");
+  const statusOptions = DOCUMENT_STATUSES.map(
+    (status) => `<option value="${status}"${status === "active" ? " selected" : ""}>${escapeHtml(status)}</option>`,
+  ).join("");
+
+  return [
+    '<div class="atlas-modal-backdrop" hidden data-atlas-modal>',
+    '<div class="atlas-modal" role="dialog" aria-modal="true" aria-labelledby="atlas-modal-heading">',
+    '<header class="atlas-modal-head">',
+    '<h2 id="atlas-modal-heading" data-atlas-modal-title>仕様を追加</h2>',
+    '<button type="button" class="atlas-icon-btn" data-atlas-close-modal aria-label="閉じる">×</button>',
+    "</header>",
+    '<form class="atlas-modal-form" data-atlas-form>',
+    '<input type="hidden" name="expectedUpdatedAt" value="">',
+    '<div class="atlas-form-grid">',
+    '<label class="atlas-field"><span>ID (kebab-case)</span><input name="id" required pattern="[a-z0-9]+(?:-[a-z0-9]+)*" placeholder="order-spec"></label>',
+    '<label class="atlas-field"><span>タイトル</span><input name="title" required placeholder="注文仕様"></label>',
+    `<label class="atlas-field"><span>カテゴリ</span><select name="category">${categoryOptions}</select></label>`,
+    `<label class="atlas-field"><span>ステータス</span><select name="status">${statusOptions}</select></label>`,
+    "</div>",
+    '<label class="atlas-field"><span>概要</span><input name="summary" placeholder="1行サマリー"></label>',
+    '<label class="atlas-field"><span>タグ (カンマ区切り)</span><input name="tags" placeholder="spec, domain, er"></label>',
+    '<div class="atlas-field">',
+    '<div class="atlas-field-row"><span>本文 (Markdown / <code>```er</code> / <code>[[doc-id]]</code>)</span><button type="button" class="atlas-btn atlas-btn-sm" data-atlas-insert-er>ERテンプレート挿入</button></div>',
+    '<textarea name="body" rows="10" placeholder="&gt; [!DECIDED]&#10;&gt; 決定事項...&#10;&#10;## 概要&#10;&#10;関連: [[architecture]]"></textarea>',
+    "</div>",
+    '<div class="atlas-modal-error" hidden role="alert" data-atlas-modal-error></div>',
+    '<footer class="atlas-modal-foot">',
+    '<button type="button" class="atlas-btn" data-atlas-close-modal>キャンセル</button>',
+    '<button type="submit" class="atlas-btn atlas-btn-primary" data-atlas-submit>保存</button>',
+    "</footer>",
+    "</form>",
+    "</div>",
+    "</div>",
   ].join("\n");
 }
 
@@ -74,125 +676,1245 @@ const THEME_BOOTSTRAP = `
 (() => {
   let stored = null;
   try { stored = localStorage.getItem("cm-theme"); } catch {}
-  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  document.documentElement.dataset.theme = stored === "light" || stored === "dark" ? stored : prefersDark ? "dark" : "light";
+  document.documentElement.dataset.theme = stored === "light" ? "light" : "dark";
 })();
 `.trim();
 
-const VIEWER_CSS = `
+const ATLAS_CSS = `
 :root {
-  color-scheme: light;
-  --background: #ffffff;
-  --foreground: #18181b;
-  --muted-foreground: #5f6470;
-  --card: #fafafa;
-  --secondary: #f0f1f3;
-  --secondary-foreground: #18181b;
-  --border: #e2e4e8;
-  --code-background: #f3f4f6;
+  color-scheme: dark;
+  --bg: #0b0e14;
+  --pane: #11161f;
+  --card: #161c28;
+  --card-hover: #1d2636;
+  --canvas-bg: #0d1118;
+  --canvas-dot: #232d40;
+  --fg: #e6edf3;
+  --muted: #8b98ab;
+  --border: #242f42;
+  --border-strong: #35455f;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --green: #22c55e;
+  --green-soft: rgba(34, 197, 94, 0.14);
+  --amber: #f59e0b;
+  --amber-soft: rgba(245, 158, 11, 0.15);
+  --rose: #f43f5e;
+  --rose-soft: rgba(244, 63, 94, 0.15);
+  --violet: #a78bfa;
+  --violet-soft: rgba(167, 139, 250, 0.15);
+  --code-bg: #0f141e;
   --radius: 10px;
   --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --background: #0e1013;
-  --foreground: #e7e9ec;
-  --muted-foreground: #9aa2ad;
-  --card: #15181c;
-  --secondary: #22272e;
-  --secondary-foreground: #e7e9ec;
-  --border: #2b3139;
-  --code-background: #1b1f25;
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f1f5f9;
+  --pane: #ffffff;
+  --card: #f8fafc;
+  --card-hover: #eef2f7;
+  --canvas-bg: #f4f7fb;
+  --canvas-dot: #cbd5e1;
+  --fg: #0f172a;
+  --muted: #475569;
+  --border: #dbe3ee;
+  --border-strong: #94a3b8;
+  --accent: #0284c7;
+  --accent-soft: rgba(2, 132, 199, 0.12);
+  --green: #15803d;
+  --green-soft: rgba(21, 128, 61, 0.12);
+  --amber: #b45309;
+  --amber-soft: rgba(180, 83, 9, 0.12);
+  --rose: #be123c;
+  --rose-soft: rgba(190, 18, 60, 0.12);
+  --violet: #6d28d9;
+  --violet-soft: rgba(109, 40, 217, 0.12);
+  --code-bg: #f1f5f9;
 }
-body { margin: 0; background: var(--background); color: var(--foreground); font-family: var(--font-sans); }
-.viewer { max-width: 72rem; margin: 0 auto; padding: 16px 20px 48px; }
-.viewer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin: 0 0 16px; }
-.viewer-brand { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-width: 0; }
-.viewer-dir { color: var(--muted-foreground); font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
-.viewer-actions { display: flex; align-items: center; gap: 12px; font-size: 13px; }
-.viewer-live { color: var(--muted-foreground); }
-.viewer-live::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--muted-foreground); }
-.viewer-live[data-state="on"]::before { background: #16a34a; }
-.viewer-live[data-state="error"]::before { background: #dc2626; }
-.viewer-theme { font: inherit; color: var(--foreground); background: transparent; border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 12px; cursor: pointer; }
-.viewer-theme:focus-visible { outline: 2px solid var(--muted-foreground); outline-offset: 1px; }
-.viewer-alert { margin: 0 0 16px; padding: 12px 16px; border: 1px solid #dc2626; border-radius: var(--radius); background: var(--card); font-size: 14px; }
-.viewer-warning { border-color: #d97706; }
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: var(--font-sans); font-size: 13.5px; line-height: 1.5; }
+.atlas-app { display: flex; flex-direction: column; height: 100vh; min-height: 560px; overflow: hidden; }
+.atlas-topbar { display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: var(--pane); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.atlas-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.atlas-logo { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); flex-shrink: 0; }
+.atlas-brand-title { font-size: 14px; font-weight: 700; white-space: nowrap; }
+.atlas-dir { font-family: var(--font-mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+.atlas-search-wrap { flex: 1 1 260px; max-width: 480px; margin: 0 auto; }
+.atlas-search { width: 100%; font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 6px 11px; }
+.atlas-search:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
+.atlas-topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.atlas-btn { font: inherit; font-size: 12.5px; font-weight: 500; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; cursor: pointer; white-space: nowrap; }
+.atlas-btn:hover:not(:disabled) { background: var(--card-hover); border-color: var(--border-strong); }
+.atlas-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.atlas-btn-sm { font-size: 12px; padding: 4px 8px; }
+.atlas-btn-primary { background: var(--accent); color: #06131d; border-color: transparent; font-weight: 600; }
+.atlas-btn-primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); border-color: transparent; }
+.atlas-btn-accent { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.atlas-icon-btn { font: inherit; font-family: var(--font-mono); font-size: 12px; color: var(--muted); background: transparent; border: 1px solid var(--border); border-radius: 6px; padding: 3px 7px; cursor: pointer; }
+.atlas-icon-btn:hover:not(:disabled) { color: var(--fg); background: var(--card-hover); }
+.atlas-icon-btn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.atlas-icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.atlas-live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); padding: 4px 8px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); white-space: nowrap; }
+.atlas-live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.atlas-live[data-state="on"]::before { background: var(--green); }
+.atlas-live[data-state="error"]::before { background: var(--rose); }
+[data-viewer-alert]:empty { display: none; }
+[data-viewer-alert] { padding: 8px 14px 0; flex-shrink: 0; }
+.viewer-alert { margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--rose); border-radius: 8px; background: var(--rose-soft); font-size: 12.5px; }
+.viewer-warning { border-color: var(--amber); background: var(--amber-soft); }
 .viewer-alert p { margin: 0; }
-.viewer-alert ul { margin: 8px 0 0; padding-left: 1.2em; }
-.viewer-alert code { font-family: var(--font-mono); font-size: 12px; }
-.viewer .cm-warnings { display: none; }
+.viewer-alert ul { margin: 6px 0 0; padding-left: 1.2em; }
+.viewer-alert code { font-family: var(--font-mono); font-size: 11.5px; }
+.atlas-workspace { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 256px minmax(0, 1fr) 410px; }
+.atlas-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--pane); }
+.atlas-sidebar { border-right: 1px solid var(--border); }
+.atlas-detail { border-left: 1px solid var(--border); }
+.atlas-sidebar-controls { padding: 10px 10px 8px; display: grid; gap: 8px; border-bottom: 1px solid var(--border); }
+.atlas-segmented { display: inline-flex; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+.atlas-seg-btn { flex: 1 1 auto; font: inherit; font-size: 12px; color: var(--muted); background: transparent; border: 0; border-radius: 6px; padding: 4px 9px; cursor: pointer; white-space: nowrap; }
+.atlas-seg-btn:hover { color: var(--fg); }
+.atlas-seg-btn.is-active { background: var(--card-hover); color: var(--fg); font-weight: 600; box-shadow: inset 0 0 0 1px var(--border-strong); }
+.atlas-select { font: inherit; font-size: 12px; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 7px; padding: 5px 8px; width: 100%; }
+.atlas-index-scroll { flex: 1 1 auto; overflow-y: auto; padding: 8px; }
+.atlas-group { margin: 0 0 12px; }
+.atlas-group-head { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.atlas-group-count { font-family: var(--font-mono); font-size: 11px; opacity: 0.8; }
+.atlas-group ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.atlas-index-item { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; font: inherit; font-size: 13px; color: var(--fg); background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 6px 8px; cursor: pointer; }
+.atlas-index-item:hover { background: var(--card); }
+.atlas-index-item[aria-current="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--fg); font-weight: 600; }
+.atlas-index-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.atlas-index-item-badges { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.atlas-pill { display: inline-flex; align-items: center; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 600; background: var(--card); color: var(--muted); border: 1px solid var(--border); white-space: nowrap; }
+.atlas-pill-er { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.atlas-pill-ref { font-family: var(--font-mono); font-size: 10.5px; }
+.atlas-pill-wiki { background: var(--violet-soft); color: var(--violet); border-color: transparent; }
+.atlas-sidebar-footer { padding: 8px 10px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 11.5px; color: var(--muted); background: var(--card); }
+.atlas-status-dot::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 5px; background: var(--green); vertical-align: middle; }
+.atlas-status-dot[data-state="error"]::before { background: var(--rose); }
+.atlas-diag-chip { font: inherit; font-size: 11px; font-weight: 600; border-radius: 999px; padding: 1px 8px; border: 1px solid var(--border); background: var(--green-soft); color: var(--green); cursor: pointer; }
+.atlas-diag-chip[data-state="warn"] { background: var(--amber-soft); color: var(--amber); border-color: var(--amber); }
+.atlas-updated-at { margin-left: auto; font-family: var(--font-mono); font-size: 10.5px; }
+.atlas-canvas-pane { background: var(--canvas-bg); position: relative; }
+.atlas-pane-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 12px; background: var(--pane); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.atlas-canvas-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.atlas-mono-badge { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 2px 8px; }
+.atlas-hint { font-size: 12px; color: var(--muted); }
+.atlas-canvas-controls { display: flex; align-items: center; gap: 8px; }
+.atlas-canvas-viewport { flex: 1 1 auto; min-height: 220px; overflow: auto; position: relative; background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px); background-size: 20px 20px; }
+.atlas-stage { position: relative; min-width: 100%; min-height: 100%; }
+.atlas-er-edges { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
+.atlas-edge path { stroke: var(--border-strong); stroke-width: 1.75; opacity: 0.85; transition: stroke 120ms ease, opacity 120ms ease, stroke-width 120ms ease; }
+.atlas-edge circle { fill: var(--border-strong); transition: fill 120ms ease, opacity 120ms ease; }
+.atlas-edge text { font-family: var(--font-mono); font-size: 11px; fill: var(--muted); transition: fill 120ms ease, opacity 120ms ease; }
+.atlas-edge.is-broken path { stroke: var(--rose); stroke-dasharray: 5 4; }
+.atlas-edge.is-broken circle { fill: var(--rose); }
+.atlas-edge.is-highlighted path { stroke: var(--accent); stroke-width: 2.6; opacity: 1; }
+.atlas-edge.is-highlighted circle { fill: var(--accent); opacity: 1; }
+.atlas-edge.is-highlighted text { fill: var(--fg); font-weight: 700; opacity: 1; }
+.atlas-edge.is-dimmed { opacity: 0.2; }
+.atlas-er-nodes { position: absolute; inset: 0; }
+.atlas-er-node { position: absolute; background: var(--card); border: 1.5px solid var(--border); border-radius: var(--radius); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22); cursor: grab; user-select: none; transition: border-color 120ms ease, box-shadow 120ms ease, opacity 120ms ease, transform 120ms ease; }
+.atlas-er-node:active { cursor: grabbing; }
+.atlas-er-node:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.atlas-er-node.is-selected { border-color: var(--accent); }
+.atlas-er-node.is-hovered { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), 0 10px 26px rgba(0, 0, 0, 0.34); z-index: 4; }
+.atlas-er-node.is-neighbor { border-color: var(--border-strong); box-shadow: 0 0 0 2px var(--accent-soft); z-index: 2; }
+.atlas-er-node.is-dimmed { opacity: 0.32; }
+.atlas-er-node.is-search-match { box-shadow: 0 0 0 2px var(--amber); }
+.atlas-er-node.is-pulsed { box-shadow: 0 0 0 4px var(--accent), 0 0 24px var(--accent-soft); }
+.atlas-node-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 9px 11px 7px; border-bottom: 1px solid var(--border); }
+.atlas-node-title { font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atlas-node-sub { padding: 4px 11px 0; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atlas-kind { font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); flex-shrink: 0; }
+.atlas-kind-stream { background: var(--violet-soft); color: var(--violet); }
+.atlas-kind-view { background: var(--green-soft); color: var(--green); }
+.atlas-kind-service { background: var(--amber-soft); color: var(--amber); }
+.atlas-node-fields { list-style: none; margin: 0; padding: 6px 11px 8px; display: grid; gap: 4px; }
+.atlas-node-field { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 6px; font-size: 11.5px; }
+.atlas-node-fname { font-family: var(--font-mono); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atlas-node-ftype { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); max-width: 78px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atlas-node-more { padding: 0 11px 7px; font-size: 11px; color: var(--muted); }
+.atlas-key { display: inline-flex; justify-content: center; font-family: var(--font-mono); font-size: 10px; font-weight: 700; border-radius: 4px; padding: 0 4px; }
+.atlas-key-pk { background: var(--amber-soft); color: var(--amber); }
+.atlas-key-fk { background: var(--accent-soft); color: var(--accent); }
+.atlas-key-none { color: var(--muted); }
+.atlas-canvas-empty { max-width: 420px; margin: 56px auto; padding: 20px; text-align: center; background: var(--pane); border: 1px dashed var(--border-strong); border-radius: var(--radius); }
+.atlas-canvas-empty-title { margin: 0 0 6px; font-weight: 700; }
+.atlas-canvas-empty-desc { margin: 0 0 12px; color: var(--muted); font-size: 12.5px; }
+.atlas-hover-dock { flex-shrink: 0; border-top: 1px solid var(--border); background: var(--pane); padding: 10px 14px; max-height: 245px; overflow-y: auto; }
+.atlas-dock-empty { font-size: 12.5px; color: var(--muted); padding: 6px 0; }
+.atlas-dock-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; margin: 0 0 6px; }
+.atlas-dock-title-group { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.atlas-dock-name { font-size: 14px; font-weight: 700; }
+.atlas-dock-logical { font-size: 12.5px; color: var(--muted); }
+.atlas-dock-state { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; }
+.atlas-dock-state.is-hover { background: var(--accent-soft); color: var(--accent); }
+.atlas-dock-state.is-pinned { background: var(--green-soft); color: var(--green); }
+.atlas-dock-path { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+.atlas-dock-summary { margin: 0 0 8px; font-size: 12.5px; color: var(--muted); }
+.atlas-dock-body { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(200px, 1fr); gap: 12px; align-items: start; }
+.atlas-dock-table-wrap { overflow-x: auto; }
+.atlas-dock-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.atlas-dock-table th, .atlas-dock-table td { border: 1px solid var(--border); padding: 4px 7px; text-align: left; vertical-align: top; }
+.atlas-dock-table th { background: var(--card); color: var(--muted); font-weight: 600; font-size: 11px; }
+.atlas-dock-table code { font-family: var(--font-mono); font-size: 11px; }
+.atlas-dock-section-title { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin: 0 0 4px; }
+.atlas-dock-rels { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 3px; font-size: 12px; }
+.atlas-dock-rel { color: var(--fg); }
+.atlas-dock-rel span { color: var(--muted); }
+.atlas-dock-rel.is-broken { color: var(--rose); }
+.atlas-dock-rel code { font-family: var(--font-mono); font-size: 11.5px; }
+.atlas-dock-docmeta { padding-top: 6px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.atlas-dock-docmeta strong { color: var(--fg); }
+.atlas-detail-head { padding: 10px 14px 8px; border-bottom: 1px solid var(--border); }
+.atlas-detail-title-row { display: flex; align-items: center; gap: 8px; }
+.atlas-detail-title { margin: 0; font-size: 15.5px; font-weight: 700; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atlas-pin-badge { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: var(--green-soft); color: var(--green); flex-shrink: 0; }
+.atlas-pin-badge[data-state="preview"] { background: var(--accent-soft); color: var(--accent); }
+.atlas-detail-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.atlas-detail-path { margin-top: 2px; font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+.atlas-tabs { display: flex; border-bottom: 1px solid var(--border); padding: 0 10px; gap: 4px; background: var(--card); }
+.atlas-tab { font: inherit; font-size: 12.5px; font-weight: 600; color: var(--muted); background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 8px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+.atlas-tab:hover { color: var(--fg); }
+.atlas-tab.is-active { color: var(--accent); border-bottom-color: var(--accent); }
+.atlas-tab-count { font-family: var(--font-mono); font-size: 11px; padding: 0 6px; border-radius: 999px; background: var(--pane); border: 1px solid var(--border); color: var(--muted); }
+.atlas-detail-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px; }
+.atlas-detail-footer { padding: 8px 14px; border-top: 1px solid var(--border); background: var(--card); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.atlas-footer-map { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.cm-doc-header { margin: 0 0 12px; padding: 0 0 10px; border-bottom: 1px solid var(--border); }
+.cm-doc-summary { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
+.cm-badges { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 6px; }
+.cm-doc-meta { margin: 0; font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+.cm-toc { margin: 0 0 14px; padding: 8px 10px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; font-size: 12.5px; }
+.cm-toc-title { margin: 0 0 4px; font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; }
+.cm-toc ul { list-style: none; margin: 0; padding: 0; }
+.cm-toc li { margin: 2px 0; }
+.cm-toc-l1 { padding-left: 12px; }
+.cm-toc-l2 { padding-left: 24px; }
+.cm-toc-l3 { padding-left: 36px; }
+.cm-toc a { color: var(--muted); text-decoration: none; }
+.cm-toc a:hover { color: var(--accent); text-decoration: underline; }
+.cm-body { overflow-wrap: anywhere; }
+.cm-body > :first-child { margin-top: 0; }
+.cm-body h1, .cm-body h2, .cm-body h3, .cm-body h4 { line-height: 1.3; margin: 1.3em 0 0.5em; scroll-margin-top: 10px; }
+.cm-body h1 { font-size: 1.35em; }
+.cm-body h2 { font-size: 1.15em; }
+.cm-body h3 { font-size: 1.02em; }
+.cm-body p, .cm-body ul, .cm-body ol, .cm-body blockquote, .cm-body pre, .cm-body .md-table { margin: 0 0 0.85em; }
+.cm-body ul, .cm-body ol { padding-left: 1.4em; }
+.cm-body a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.cm-body a.cm-wikilink { font-weight: 600; background: var(--accent-soft); padding: 0 4px; border-radius: 4px; text-decoration: none; }
+.cm-body a.cm-wikilink:hover { text-decoration: underline; }
+.cm-body code { font-family: var(--font-mono); font-size: 0.88em; background: var(--code-bg); border: 1px solid var(--border); border-radius: 4px; padding: 0.08em 0.35em; }
+.cm-body pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-x: auto; line-height: 1.45; }
+.cm-body pre code { border: 0; background: transparent; padding: 0; font-size: 12px; }
+.cm-body blockquote { margin-left: 0; padding: 6px 12px; border-left: 3px solid var(--border-strong); color: var(--muted); background: var(--card); border-radius: 0 8px 8px 0; }
+.cm-body blockquote.cm-callout { border: 1px solid var(--border); border-left-width: 4px; border-radius: 8px; padding: 10px 12px; color: var(--fg); }
+.cm-body blockquote.cm-callout-decided { background: var(--green-soft); border-color: var(--green); }
+.cm-body blockquote.cm-callout-note { background: var(--accent-soft); border-color: var(--accent); }
+.cm-body blockquote.cm-callout-warning { background: var(--amber-soft); border-color: var(--amber); }
+.cm-body .cm-callout-title { margin: 0 0 4px; font-size: 11.5px; font-weight: 800; letter-spacing: 0.04em; }
+.cm-body blockquote.cm-callout-decided .cm-callout-title { color: var(--green); }
+.cm-body blockquote.cm-callout-note .cm-callout-title { color: var(--accent); }
+.cm-body blockquote.cm-callout-warning .cm-callout-title { color: var(--amber); }
+.cm-body .md-table { overflow-x: auto; }
+.cm-body table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.cm-body th, .cm-body td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
+.cm-body th { background: var(--card); font-weight: 600; }
+.atlas-raw { margin: 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.atlas-card-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.atlas-link-card { width: 100%; text-align: left; font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; cursor: pointer; display: block; }
+.atlas-link-card:hover:not(.is-static) { background: var(--card-hover); border-color: var(--accent); }
+.atlas-link-card.is-static { cursor: default; }
+.atlas-link-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
+.atlas-link-card-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.atlas-link-card-sub code, .atlas-link-card-head code { font-family: var(--font-mono); font-size: 11.5px; }
+.atlas-sev { font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 4px; }
+.atlas-sev-error { background: var(--rose-soft); color: var(--rose); }
+.atlas-sev-warn { background: var(--amber-soft); color: var(--amber); }
+.atlas-diag-ok { padding: 12px; border-radius: 8px; background: var(--green-soft); border: 1px solid var(--green); color: var(--green); font-weight: 600; font-size: 12.5px; }
+.atlas-empty-inline { color: var(--muted); font-size: 12.5px; margin: 6px 0; }
+.atlas-modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.62); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 40; }
+.atlas-modal { width: min(680px, 100%); max-height: 90vh; overflow-y: auto; background: var(--pane); border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); }
+.atlas-modal-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.atlas-modal-head h2 { margin: 0; font-size: 15px; }
+.atlas-modal-form { padding: 14px 16px; display: grid; gap: 10px; }
+.atlas-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.atlas-field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.atlas-field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.atlas-field input, .atlas-field select, .atlas-field textarea { font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; width: 100%; }
+.atlas-field textarea { font-family: var(--font-mono); font-size: 12.5px; resize: vertical; }
+.atlas-modal-error { padding: 8px 10px; border-radius: 7px; background: var(--rose-soft); border: 1px solid var(--rose); color: var(--rose); font-size: 12.5px; }
+.atlas-modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; border-top: 1px solid var(--border); }
+@media (max-width: 1120px) {
+  .atlas-workspace { grid-template-columns: 220px minmax(0, 1fr) 340px; }
+  .atlas-dock-body { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 860px) {
+  .atlas-app { height: auto; overflow: visible; }
+  .atlas-workspace { grid-template-columns: minmax(0, 1fr); }
+  .atlas-sidebar, .atlas-detail { border: 0; border-top: 1px solid var(--border); }
+  .atlas-canvas-viewport { min-height: 320px; }
+  .atlas-form-grid { grid-template-columns: minmax(0, 1fr); }
+}
 `.trim();
 
-const VIEWER_SCRIPT = `
+const ATLAS_SCRIPT = `
 (() => {
-  const html = document.documentElement;
-  const toggle = document.querySelector("[data-viewer-theme]");
-  const syncToggle = () => {
-    if (!toggle) return;
-    const dark = html.dataset.theme === "dark";
-    toggle.textContent = dark ? "Light mode" : "Dark mode";
-    toggle.setAttribute("aria-pressed", String(dark));
+  const esc = (value) => String(value == null ? "" : value).replace(/[&<>"']/g, (ch) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch] || ch
+  ));
+  const toggleClass = (node, name, on) => {
+    if (!node) return;
+    if (node.classList && typeof node.classList.toggle === "function") {
+      node.classList.toggle(name, Boolean(on));
+      return;
+    }
+    const raw = (node.getAttribute && node.getAttribute("class")) || "";
+    const list = raw.split(/\\s+/).filter(Boolean).filter((item) => item !== name);
+    if (on) list.push(name);
+    if (node.setAttribute) node.setAttribute("class", list.join(" "));
   };
-  syncToggle();
-  if (toggle) toggle.addEventListener("click", () => {
-    html.dataset.theme = html.dataset.theme === "dark" ? "light" : "dark";
-    try { localStorage.setItem("cm-theme", html.dataset.theme); } catch {}
-    syncToggle();
-  });
+  const closest = (target, selector) => {
+    const el = target && typeof target.closest === "function" ? target : target && target.parentElement ? target.parentElement : null;
+    return el ? el.closest(selector) : null;
+  };
 
-  const live = document.querySelector("[data-viewer-live]");
-  const setLive = (text, state) => {
-    if (!live) return;
-    live.textContent = text;
-    live.dataset.state = state;
+  const stateNode = document.querySelector("script[data-atlas-state]");
+  let initialPayload = {
+    title: "Context Atlas",
+    docsDir: "",
+    initialMode: "context",
+    initialTab: "spec",
+    snapshot: { title: "Context Atlas", documents: [], atlas: { entities: [], edges: [], backlinksByDoc: {}, connectedDocIds: [], diagnostics: [], canvas: { width: 680, height: 400 } }, warnings: [], selectedId: null, selectedEntity: null },
   };
-  let refreshing = false;
-  let pending = false;
-  const refresh = async () => {
-    if (refreshing) { pending = true; return; }
-    refreshing = true;
-    try {
-      const response = await fetch(location.pathname + location.search, { cache: "no-store", headers: { accept: "text/html" } });
-      const next = new DOMParser().parseFromString(await response.text(), "text/html");
-      const active = document.activeElement;
-      const searchFocused = active instanceof HTMLInputElement && active.matches("[data-cm-search]");
-      for (const selector of ["[data-viewer-alert]", "[data-cm-root]"]) {
-        const incoming = next.querySelector(selector);
-        const current = document.querySelector(selector);
-        if (incoming && current) current.replaceWith(document.importNode(incoming, true));
-      }
-      document.dispatchEvent(new CustomEvent("cm:refresh"));
-      const search = document.querySelector("[data-cm-search]");
-      if (searchFocused && search instanceof HTMLInputElement) {
-        search.focus();
-        search.setSelectionRange(search.value.length, search.value.length);
-      }
-      setLive("Live", "on");
-    } catch {
-      setLive("Refresh failed", "error");
-    } finally {
-      refreshing = false;
-      if (pending) { pending = false; refresh(); }
+  try {
+    if (stateNode && stateNode.textContent) initialPayload = JSON.parse(stateNode.textContent);
+  } catch {}
+
+  const INDEX_GROUPS = [
+    { id: "spec", label: "仕様", categories: ["spec"] },
+    { id: "skill", label: "Skills", categories: ["skill"] },
+    { id: "decision", label: "決定", categories: ["decision"] },
+    { id: "design", label: "設計・ガイド", categories: ["architecture", "guide", "reference", "note"] },
+  ];
+  const CATEGORY_LABELS = {
+    spec: "仕様", skill: "Skill", decision: "決定", architecture: "アーキテクチャ",
+    guide: "ガイド", reference: "リファレンス", note: "メモ",
+  };
+  const DIAG_KIND_LABELS = {
+    orphan_document: "孤立文書", broken_wiki_link: "Wikiリンク切れ", broken_relation: "ER参照切れ",
+    invalid_filename: "不正ファイル名", invalid_document: "不正ドキュメント",
+  };
+
+  const readParams = () => {
+    try { return new URL(location.href).searchParams; } catch { return new URLSearchParams(); }
+  };
+  const params = readParams();
+  const validMode = (m) => (m === "context" || m === "logical" || m === "physical" ? m : null);
+  const validTab = (t) => (t === "spec" || t === "backlinks" || t === "diagnostics" ? t : null);
+
+  let snapshot = initialPayload.snapshot;
+  const state = {
+    q: "",
+    scope: "all",
+    category: "",
+    mode: validMode(params.get("mode")) || initialPayload.initialMode || "context",
+    tab: validTab(params.get("tab")) || initialPayload.initialTab || "spec",
+    selectedDocId: params.get("doc") || snapshot.selectedId || (snapshot.documents[0] ? snapshot.documents[0].document.id : null),
+    selectedEntity: params.get("entity") || snapshot.selectedEntity || null,
+    hoveredEntity: null,
+    pinned: Boolean(params.get("doc") || params.get("entity")),
+    rawMode: false,
+    positions: new Map(),
+    modalEditId: null,
+  };
+
+  const getDocItem = (id) => snapshot.documents.find((item) => item.document.id === id) || null;
+  const getEntity = (name) => snapshot.atlas.entities.find((entity) => entity.name === name) || null;
+  const getEntityForDoc = (docId) => snapshot.atlas.entities.find((entity) => entity.docId === docId) || null;
+
+  const ensureValidSelection = () => {
+    if (state.selectedEntity && !getEntity(state.selectedEntity)) state.selectedEntity = null;
+    if (state.selectedDocId && !getDocItem(state.selectedDocId)) {
+      state.selectedDocId = snapshot.documents[0] ? snapshot.documents[0].document.id : null;
+    }
+    if (!state.selectedDocId && snapshot.documents[0]) {
+      state.selectedDocId = snapshot.documents[0].document.id;
     }
   };
-  if (!("EventSource" in window)) { setLive("Live refresh unavailable", "off"); return; }
+  ensureValidSelection();
+
+  const syncUrl = () => {
+    try {
+      const url = new URL(location.href);
+      if (state.selectedDocId) url.searchParams.set("doc", state.selectedDocId);
+      else url.searchParams.delete("doc");
+      if (state.selectedEntity) url.searchParams.set("entity", state.selectedEntity);
+      else url.searchParams.delete("entity");
+      url.searchParams.set("mode", state.mode);
+      url.searchParams.set("tab", state.tab);
+      history.replaceState(history.state, "", url.href);
+    } catch {}
+  };
+
+  const getPosition = (entity) => {
+    const custom = state.positions.get(entity.name);
+    return custom ? { x: custom.x, y: custom.y } : { x: entity.x, y: entity.y };
+  };
+
+  const activePreviewDocId = () => {
+    if (!state.pinned && state.hoveredEntity) {
+      const ent = getEntity(state.hoveredEntity);
+      if (ent && getDocItem(ent.docId)) return ent.docId;
+    }
+    return state.selectedDocId;
+  };
+
+  const keyPillHtml = (key) => {
+    if (key === "pk") return '<span class="atlas-key atlas-key-pk">PK</span>';
+    if (key === "fk") return '<span class="atlas-key atlas-key-fk">FK</span>';
+    return '<span class="atlas-key atlas-key-none">—</span>';
+  };
+
+  const renderDockHtml = (entity, isHovering) => {
+    if (!entity) {
+      return '<div class="atlas-dock-empty">ERテーブルにホバーすると詳細（カラム定義・リレーション・参照文書）が表示されます。</div>';
+    }
+    const owner = getDocItem(entity.docId);
+    const outgoing = snapshot.atlas.edges.filter((edge) => edge.from === entity.name);
+    const incoming = snapshot.atlas.edges.filter((edge) => !edge.broken && edge.to === entity.name);
+    const stateLabel = isHovering ? "ホバー中" : state.pinned ? "固定中" : "選択中";
+    const stateClass = isHovering ? "is-hover" : "is-pinned";
+
+    let thead = "";
+    let tbody = "";
+    if (state.mode === "logical") {
+      thead = "<tr><th>Key</th><th>論理名</th><th>型</th><th>説明</th></tr>";
+      tbody = (entity.fields || []).map((f) =>
+        "<tr><td>" + keyPillHtml(f.key) + "</td><td><strong>" + esc(f.logicalName || f.name) +
+        "</strong></td><td><code>" + esc(f.type) + "</code></td><td>" + esc(f.description || f.references || "—") + "</td></tr>"
+      ).join("");
+    } else if (state.mode === "physical") {
+      thead = "<tr><th>Key</th><th>カラム名</th><th>物理型</th><th>NULL</th><th>参照先</th></tr>";
+      tbody = (entity.fields || []).map((f) =>
+        "<tr><td>" + keyPillHtml(f.key) + "</td><td><code>" + esc(f.name) +
+        "</code></td><td><code>" + esc(f.type) + "</code></td><td>" +
+        (f.nullable === false ? "NOT NULL" : f.nullable === true ? "NULL" : "—") +
+        "</td><td>" + (f.references ? "<code>" + esc(f.references) + "</code>" : "—") + "</td></tr>"
+      ).join("");
+    } else {
+      thead = "<tr><th>Key</th><th>フィールド</th><th>役割・概要</th></tr>";
+      tbody = (entity.fields || []).map((f) =>
+        "<tr><td>" + keyPillHtml(f.key) + "</td><td><code>" + esc(f.name) +
+        "</code></td><td>" + esc(f.description || f.logicalName || f.type) + "</td></tr>"
+      ).join("");
+    }
+
+    const rels = []
+      .concat(outgoing.map((edge) =>
+        '<li class="atlas-dock-rel' + (edge.broken ? " is-broken" : "") + '">→ <code>' + esc(edge.to) + "</code> <span>" +
+        esc(edge.label) + (edge.cardinality ? " (" + esc(edge.cardinality) + ")" : "") + (edge.broken ? " [未定義]" : "") + "</span></li>"))
+      .concat(incoming.map((edge) =>
+        '<li class="atlas-dock-rel">← <code>' + esc(edge.from) + "</code> <span>" +
+        esc(edge.label) + (edge.cardinality ? " (" + esc(edge.cardinality) + ")" : "") + "</span></li>"));
+
+    const ownerMeta = owner
+      ? '<div class="atlas-dock-docmeta"><strong>' + esc(owner.document.title) + "</strong>" +
+        (owner.document.summary ? " — " + esc(owner.document.summary) : "") +
+        ' <span class="atlas-pill atlas-pill-ref">バックリンク ' + owner.backlinks.length + "件</span></div>"
+      : "";
+
+    return (
+      '<div class="atlas-dock-header"><div class="atlas-dock-title-group">' +
+      '<strong class="atlas-dock-name">' + esc(entity.name) + "</strong>" +
+      (entity.logicalName ? '<span class="atlas-dock-logical">' + esc(entity.logicalName) + "</span>" : "") +
+      '<span class="atlas-kind atlas-kind-' + esc(entity.kind) + '">' + esc(entity.kind) + "</span>" +
+      '<span class="atlas-dock-state ' + stateClass + '">' + stateLabel + "</span>" +
+      '</div><span class="atlas-dock-path">docs/context/' + esc(entity.docId) + ".md</span></div>" +
+      (entity.summary ? '<p class="atlas-dock-summary">' + esc(entity.summary) + "</p>" : "") +
+      '<div class="atlas-dock-body">' +
+      (tbody ? '<div class="atlas-dock-table-wrap"><table class="atlas-dock-table"><thead>' + thead + "</thead><tbody>" + tbody + "</tbody></table></div>" : '<p class="atlas-empty-inline">フィールド定義はありません。</p>') +
+      '<div class="atlas-dock-side"><div class="atlas-dock-section-title">リレーション (' + rels.length + ")</div>" +
+      (rels.length ? '<ul class="atlas-dock-rels" role="list">' + rels.join("") + "</ul>" : '<p class="atlas-empty-inline">接続されたリレーションはありません。</p>') +
+      ownerMeta + "</div></div>"
+    );
+  };
+
+  const buildEdgesSvg = () => {
+    const byName = new Map(snapshot.atlas.entities.map((e) => [e.name, e]));
+    return snapshot.atlas.edges.map((edge) => {
+      const from = byName.get(edge.from);
+      const to = byName.get(edge.to);
+      if (!from || !to) return "";
+      const fp = getPosition(from);
+      const tp = getPosition(to);
+      const rightFlow = fp.x + from.width / 2 <= tp.x + to.width / 2;
+      const x1 = rightFlow ? fp.x + from.width : fp.x;
+      const y1 = fp.y + Math.round(from.height / 2);
+      const x2 = rightFlow ? tp.x : tp.x + to.width;
+      const y2 = tp.y + Math.round(to.height / 2);
+      const dx = Math.max(44, Math.abs(x2 - x1) * 0.45);
+      const c1x = rightFlow ? x1 + dx : x1 - dx;
+      const c2x = rightFlow ? x2 - dx : x2 + dx;
+      const midX = Math.round((x1 + x2) / 2);
+      const midY = Math.round((y1 + y2) / 2) - 8;
+      const label = edge.cardinality ? edge.label + " (" + edge.cardinality + ")" : edge.label;
+      return (
+        '<g class="atlas-edge' + (edge.broken ? " is-broken" : "") + '" data-atlas-edge="' + esc(edge.id) +
+        '" data-from="' + esc(edge.from) + '" data-to="' + esc(edge.to) + '">' +
+        '<path d="M ' + x1 + " " + y1 + " C " + c1x + " " + y1 + ", " + c2x + " " + y2 + ", " + x2 + " " + y2 + '" fill="none" />' +
+        '<circle cx="' + x2 + '" cy="' + y2 + '" r="4" />' +
+        '<text x="' + midX + '" y="' + midY + '" text-anchor="middle">' + esc(label) + "</text></g>"
+      );
+    }).join("");
+  };
+
+  const renderNodeInner = (entity) => {
+    const title = state.mode === "logical" && entity.logicalName ? entity.logicalName : entity.name;
+    const sub = state.mode === "logical" && entity.logicalName ? entity.name : (entity.logicalName || entity.summary || "");
+    const fields = (entity.fields || []).slice(0, 4).map((f) => {
+      const fname = state.mode === "logical" && f.logicalName ? f.logicalName : f.name;
+      const ftype = state.mode === "context" ? (f.description || f.logicalName || f.type) : f.type;
+      return '<li class="atlas-node-field">' + keyPillHtml(f.key) + '<span class="atlas-node-fname">' + esc(fname) + '</span><span class="atlas-node-ftype">' + esc(ftype) + "</span></li>";
+    }).join("");
+    const more = entity.fields && entity.fields.length > 4 ? '<div class="atlas-node-more">+' + (entity.fields.length - 4) + " fields</div>" : "";
+    return (
+      '<div class="atlas-node-head"><span class="atlas-node-title">' + esc(title) +
+      '</span><span class="atlas-kind atlas-kind-' + esc(entity.kind) + '">' + esc(entity.kind) + "</span></div>" +
+      (sub ? '<div class="atlas-node-sub">' + esc(sub) + "</div>" : "") +
+      '<ul class="atlas-node-fields" role="list">' + fields + "</ul>" + more
+    );
+  };
+
+  const renderCanvasContent = () => {
+    const viewport = document.querySelector("[data-atlas-canvas]");
+    if (!viewport) return;
+    if (snapshot.atlas.entities.length === 0) {
+      viewport.innerHTML =
+        '<div class="atlas-canvas-empty" data-atlas-canvas-empty><p class="atlas-canvas-empty-title">ERエンティティがまだ定義されていません</p>' +
+        '<p class="atlas-canvas-empty-desc">任意の仕様ドキュメント内に <code>\`\`\`er</code> JSONブロックを追加すると、リレーション図とホバー詳細が自動生成されます。</p>' +
+        '<button type="button" class="atlas-btn atlas-btn-primary" data-atlas-open-modal>+ 仕様を追加</button></div>';
+      return;
+    }
+    const cw = snapshot.atlas.canvas.width;
+    const ch = snapshot.atlas.canvas.height;
+    const nodesHtml = snapshot.atlas.entities.map((entity) => {
+      const pos = getPosition(entity);
+      return (
+        '<div class="atlas-er-node" tabindex="0" role="button" data-atlas-entity="' + esc(entity.name) +
+        '" data-atlas-doc="' + esc(entity.docId) + '" style="left:' + pos.x + "px;top:" + pos.y + "px;width:" + entity.width + 'px">' +
+        renderNodeInner(entity) + "</div>"
+      );
+    }).join("");
+    viewport.innerHTML =
+      '<div class="atlas-stage" data-atlas-stage style="width:' + cw + "px;height:" + ch + 'px">' +
+      '<svg class="atlas-er-edges" data-atlas-edges viewBox="0 0 ' + cw + " " + ch + '" width="' + cw + '" height="' + ch + '" aria-hidden="true">' +
+      buildEdgesSvg() + "</svg>" +
+      '<div class="atlas-er-nodes" data-atlas-nodes>' + nodesHtml + "</div></div>";
+  };
+
+  const renderIndexContent = () => {
+    const container = document.querySelector("[data-atlas-index]");
+    if (!container) return;
+    const connectedSet = new Set(snapshot.atlas.connectedDocIds || []);
+    const sections = INDEX_GROUPS.map((group) => {
+      const items = snapshot.documents.filter((item) => group.categories.includes(item.document.category));
+      const lis = items.map((item) => {
+        const id = esc(item.document.id);
+        const badges = (connectedSet.has(item.document.id) ? '<span class="atlas-pill atlas-pill-er">ER</span>' : "") +
+          (item.backlinks.length > 0 ? '<span class="atlas-pill atlas-pill-ref">↩ ' + item.backlinks.length + "</span>" : "");
+        return '<li data-cm-item="' + id + '"><button type="button" class="atlas-index-item" aria-current="false" data-cm-select="' + id + '">' +
+          '<span class="atlas-index-item-title">' + esc(item.document.title) + '</span><span class="atlas-index-item-badges">' + badges + "</span></button></li>";
+      }).join("");
+      return '<section class="atlas-group" data-atlas-group="' + group.id + '"' + (items.length === 0 ? " hidden" : "") + '>' +
+        '<header class="atlas-group-head"><span>' + esc(group.label) + '</span><span class="atlas-group-count" data-atlas-group-count="' + group.id + '">' + items.length + "</span></header>" +
+        '<ul role="list">' + lis + "</ul></section>";
+    }).join("");
+    container.innerHTML = sections + '<p class="atlas-empty-inline" hidden data-atlas-index-empty>一致する文書がありません。</p>';
+  };
+
+  const renderDocsArticles = () => {
+    const container = document.querySelector("[data-atlas-docs]");
+    if (!container) return;
+    if (snapshot.documents.length === 0) {
+      container.innerHTML = '<p class="atlas-empty-inline">表示するドキュメントがありません。</p>';
+      return;
+    }
+    container.innerHTML = snapshot.documents.map((item) => {
+      const doc = item.document;
+      const prefix = doc.id + "--";
+      const badges = '<span class="atlas-pill">' + esc(CATEGORY_LABELS[doc.category] || doc.category) + "</span>" +
+        '<span class="atlas-pill">' + esc(doc.status) + "</span>" +
+        (doc.tags || []).map((t) => '<span class="atlas-pill">#' + esc(t) + "</span>").join("");
+      let tocHtml = "";
+      if (item.toc && item.toc.length >= 2) {
+        const minDepth = Math.min.apply(null, item.toc.map((e) => e.depth));
+        tocHtml = '<nav class="cm-toc" aria-label="目次"><p class="cm-toc-title">目次</p><ul role="list">' +
+          item.toc.map((e) => '<li class="cm-toc-l' + (e.depth - minDepth) + '"><a href="#' + esc(prefix + e.anchor) + '" data-cm-toc>' + esc(e.text) + "</a></li>").join("") +
+          "</ul></nav>";
+      }
+      return '<article class="cm-doc" data-cm-doc="' + esc(doc.id) + '" hidden><header class="cm-doc-header">' +
+        (doc.summary ? '<p class="cm-doc-summary">' + esc(doc.summary) + "</p>" : "") +
+        '<div class="cm-badges">' + badges + '</div><p class="cm-doc-meta">' + esc(doc.id) + " · Updated " + esc(doc.updatedAt.slice(0, 10)) + "</p></header>" +
+        tocHtml + '<div class="cm-body">' + item.html + "</div></article>";
+    }).join("");
+  };
+
+  const applyHoverAndCanvasHighlight = () => {
+    const hovered = state.hoveredEntity;
+    const terms = state.q.toLowerCase().split(/\\s+/).filter(Boolean);
+    const matchingEntities = new Set();
+    if (terms.length > 0) {
+      snapshot.atlas.entities.forEach((entity) => {
+        const hay = [entity.name, entity.logicalName || "", entity.summary || "", entity.kind, entity.docId]
+          .concat((entity.fields || []).map((f) => [f.name, f.logicalName || "", f.type, f.description || ""].join(" ")))
+          .join(" ").toLowerCase();
+        if (terms.every((t) => hay.includes(t))) matchingEntities.add(entity.name);
+      });
+    }
+
+    const edges = Array.from(document.querySelectorAll("[data-atlas-edge]"));
+    const nodes = Array.from(document.querySelectorAll("[data-atlas-entity]"));
+    const neighbors = new Set();
+
+    edges.forEach((edge) => {
+      const from = edge.getAttribute("data-from");
+      const to = edge.getAttribute("data-to");
+      if (hovered) {
+        const connected = from === hovered || to === hovered;
+        toggleClass(edge, "is-highlighted", connected);
+        toggleClass(edge, "is-dimmed", !connected);
+        if (connected) {
+          if (from && from !== hovered) neighbors.add(from);
+          if (to && to !== hovered) neighbors.add(to);
+        }
+      } else {
+        const selectedMatch = state.selectedEntity && (from === state.selectedEntity || to === state.selectedEntity);
+        toggleClass(edge, "is-highlighted", Boolean(selectedMatch));
+        toggleClass(edge, "is-dimmed", terms.length > 0 && !matchingEntities.has(from) && !matchingEntities.has(to));
+      }
+    });
+
+    nodes.forEach((node) => {
+      const name = node.getAttribute("data-atlas-entity");
+      toggleClass(node, "is-selected", name === state.selectedEntity);
+      toggleClass(node, "is-hovered", Boolean(hovered && name === hovered));
+      toggleClass(node, "is-neighbor", Boolean(hovered && name !== hovered && neighbors.has(name)));
+      toggleClass(node, "is-search-match", Boolean(terms.length > 0 && matchingEntities.has(name)));
+      const dimByHover = Boolean(hovered && name !== hovered && !neighbors.has(name));
+      const dimBySearch = Boolean(!hovered && terms.length > 0 && !matchingEntities.has(name));
+      toggleClass(node, "is-dimmed", dimByHover || dimBySearch);
+    });
+
+    const dock = document.querySelector("[data-atlas-hover-dock]");
+    if (dock) {
+      const dockEntity = (hovered ? getEntity(hovered) : null) || (state.selectedEntity ? getEntity(state.selectedEntity) : null) || getEntityForDoc(activePreviewDocId());
+      dock.setAttribute("data-atlas-dock-entity", dockEntity ? dockEntity.name : "");
+      dock.innerHTML = renderDockHtml(dockEntity, Boolean(hovered));
+    }
+  };
+
+  const applyRightPane = () => {
+    const previewDocId = activePreviewDocId();
+    const item = getDocItem(previewDocId);
+    const isHoverPreview = Boolean(!state.pinned && state.hoveredEntity && item && item.document.id !== state.selectedDocId);
+
+    const titleEl = document.querySelector("[data-atlas-detail-title]");
+    if (titleEl) titleEl.textContent = item ? item.document.title : "ドキュメント未選択";
+    const pathEl = document.querySelector("[data-atlas-detail-path]");
+    if (pathEl) pathEl.textContent = item ? "docs/context/" + item.document.id + ".md" : "docs/context/";
+    const pinBadge = document.querySelector("[data-atlas-pin-badge]");
+    if (pinBadge) {
+      if (isHoverPreview) {
+        pinBadge.hidden = false;
+        pinBadge.setAttribute("data-state", "preview");
+        pinBadge.textContent = "プレビュー中";
+      } else if (state.pinned && item) {
+        pinBadge.hidden = false;
+        pinBadge.setAttribute("data-state", "pinned");
+        pinBadge.textContent = "固定中";
+      } else {
+        pinBadge.hidden = true;
+      }
+    }
+
+    const editBtn = document.querySelector("[data-atlas-edit-doc]");
+    if (editBtn) editBtn.disabled = !item;
+
+    document.querySelectorAll("[data-atlas-tab]").forEach((btn) => {
+      const active = btn.getAttribute("data-atlas-tab") === state.tab;
+      toggleClass(btn, "is-active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+    document.querySelectorAll("[data-atlas-panel]").forEach((panel) => {
+      panel.hidden = panel.getAttribute("data-atlas-panel") !== state.tab;
+    });
+
+    const docsWrap = document.querySelector("[data-atlas-docs]");
+    const rawView = document.querySelector("[data-atlas-raw-view]");
+    if (docsWrap) docsWrap.hidden = state.rawMode;
+    if (rawView) {
+      rawView.hidden = !state.rawMode;
+      const code = rawView.querySelector("code");
+      if (code) code.textContent = item ? item.rawMarkdown : "";
+    }
+    const rawBtn = document.querySelector("[data-atlas-toggle-raw]");
+    if (rawBtn) rawBtn.setAttribute("aria-pressed", String(state.rawMode));
+
+    document.querySelectorAll("[data-cm-doc]").forEach((article) => {
+      article.hidden = article.getAttribute("data-cm-doc") !== (item ? item.document.id : null);
+    });
+
+    const blCountEl = document.querySelector('[data-atlas-tab-count="backlinks"]');
+    if (blCountEl) blCountEl.textContent = String(item ? item.backlinks.length : 0);
+    const blList = document.querySelector("[data-atlas-backlinks-list]");
+    if (blList) {
+      const links = item ? item.backlinks : [];
+      if (links.length === 0) {
+        blList.innerHTML = '<p class="atlas-empty-inline">この文書を参照しているバックリンクはありません。</p>';
+      } else {
+        blList.innerHTML = '<ul class="atlas-card-list" role="list">' + links.map((entry) => {
+          const badge = entry.reason === "er_relation"
+            ? '<span class="atlas-pill atlas-pill-er">ER参照</span>'
+            : '<span class="atlas-pill atlas-pill-wiki">Wikiリンク</span>';
+          return '<li><button type="button" class="atlas-link-card" data-atlas-backlink-doc="' + esc(entry.sourceDocId) + '">' +
+            '<div class="atlas-link-card-head"><strong>' + esc(entry.sourceTitle) + "</strong>" + badge + "</div>" +
+            '<div class="atlas-link-card-sub"><code>' + esc(entry.sourceDocId) + ".md</code> · " + esc(entry.detail) + "</div></button></li>";
+        }).join("") + "</ul>";
+      }
+    }
+
+    const diags = snapshot.atlas.diagnostics || [];
+    const diagCountEl = document.querySelector('[data-atlas-tab-count="diagnostics"]');
+    if (diagCountEl) diagCountEl.textContent = String(diags.length);
+    const diagList = document.querySelector("[data-atlas-diagnostics-list]");
+    if (diagList) {
+      if (diags.length === 0) {
+        diagList.innerHTML = '<div class="atlas-diag-ok">孤立文書・リンク切れ・破損ファイルはありません。</div>';
+      } else {
+        diagList.innerHTML = '<ul class="atlas-card-list" role="list">' + diags.map((d) => {
+          const sevClass = d.severity === "error" ? "atlas-sev-error" : "atlas-sev-warn";
+          const sevLabel = d.severity === "error" ? "エラー" : "警告";
+          const open = d.docId ? '<button type="button" class="atlas-link-card" data-atlas-diag-doc="' + esc(d.docId) + '">' : '<div class="atlas-link-card is-static">';
+          const close = d.docId ? "</button>" : "</div>";
+          return "<li>" + open + '<div class="atlas-link-card-head"><span class="atlas-sev ' + sevClass + '">' + sevLabel + "</span><strong>" +
+            esc(DIAG_KIND_LABELS[d.kind] || d.kind) + "</strong>" + (d.file ? "<code>" + esc(d.file) + "</code>" : "") + "</div>" +
+            '<div class="atlas-link-card-sub">' + esc(d.message) + "</div>" + close + "</li>";
+        }).join("") + "</ul>";
+      }
+    }
+
+    const linkedEntity = item ? getEntityForDoc(item.document.id) : null;
+    const footerMap = document.querySelector("[data-atlas-footer-map]");
+    if (footerMap) {
+      footerMap.textContent = !item
+        ? "ドキュメントなし"
+        : linkedEntity
+          ? linkedEntity.name + " → docs/context/" + item.document.id + ".md"
+          : "docs/context/" + item.document.id + ".md";
+    }
+    const focusBtn = document.querySelector("[data-atlas-focus-entity]");
+    if (focusBtn) focusBtn.disabled = !linkedEntity;
+  };
+
+  const applyLeftPane = () => {
+    const terms = state.q.toLowerCase().split(/\\s+/).filter(Boolean);
+    const connectedSet = new Set(snapshot.atlas.connectedDocIds || []);
+    const visibleIds = new Set();
+
+    snapshot.documents.forEach((item) => {
+      const doc = item.document;
+      if (state.scope === "er" && !connectedSet.has(doc.id)) return;
+      if (state.category && doc.category !== state.category) return;
+      if (terms.length > 0) {
+        const hay = [
+          doc.id, doc.title, doc.summary, doc.category, doc.status,
+          (doc.tags || []).join(" "), doc.body,
+          (item.entities || []).map((e) => e.name + " " + (e.logicalName || "")).join(" "),
+        ].join(" ").toLowerCase();
+        if (!terms.every((t) => hay.includes(t))) return;
+      }
+      visibleIds.add(doc.id);
+    });
+
+    document.querySelectorAll("[data-cm-item]").forEach((li) => {
+      li.hidden = !visibleIds.has(li.getAttribute("data-cm-item"));
+    });
+    const activeDocId = activePreviewDocId();
+    document.querySelectorAll("[data-cm-select]").forEach((btn) => {
+      btn.setAttribute("aria-current", String(btn.getAttribute("data-cm-select") === activeDocId));
+    });
+    INDEX_GROUPS.forEach((group) => {
+      const section = document.querySelector('[data-atlas-group="' + group.id + '"]');
+      if (!section) return;
+      const count = snapshot.documents.filter((item) => group.categories.includes(item.document.category) && visibleIds.has(item.document.id)).length;
+      section.hidden = count === 0;
+      const countEl = section.querySelector('[data-atlas-group-count="' + group.id + '"]');
+      if (countEl) countEl.textContent = String(count);
+    });
+    const emptyEl = document.querySelector("[data-atlas-index-empty]");
+    if (emptyEl) emptyEl.hidden = visibleIds.size > 0;
+
+    document.querySelectorAll("[data-atlas-scope]").forEach((btn) => {
+      const active = btn.getAttribute("data-atlas-scope") === state.scope;
+      toggleClass(btn, "is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+
+    const diagChip = document.querySelector("[data-atlas-diag-summary]");
+    if (diagChip) {
+      const diags = snapshot.atlas.diagnostics || [];
+      const orphans = diags.filter((d) => d.kind === "orphan_document").length;
+      diagChip.textContent = orphans > 0 ? "孤立文書 " + orphans + "件" : diags.length > 0 ? "問題 " + diags.length + "件" : "問題なし";
+      diagChip.setAttribute("data-state", diags.length > 0 ? "warn" : "ok");
+    }
+  };
+
+  const applyModeUi = () => {
+    const root = document.querySelector("[data-atlas-root]");
+    if (root) root.setAttribute("data-atlas-mode", state.mode);
+    document.querySelectorAll("button[data-atlas-mode]").forEach((btn) => {
+      const active = btn.getAttribute("data-atlas-mode") === state.mode;
+      toggleClass(btn, "is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    document.querySelectorAll("[data-atlas-entity]").forEach((node) => {
+      const entity = getEntity(node.getAttribute("data-atlas-entity"));
+      if (entity) node.innerHTML = renderNodeInner(entity);
+    });
+  };
+
+  const applyAll = () => {
+    applyLeftPane();
+    applyHoverAndCanvasHighlight();
+    applyRightPane();
+  };
+
+  const selectDoc = (docId, options) => {
+    if (!getDocItem(docId)) return;
+    state.selectedDocId = docId;
+    const linked = getEntityForDoc(docId);
+    if (options && options.entity !== undefined) state.selectedEntity = options.entity;
+    else state.selectedEntity = linked ? linked.name : null;
+    state.pinned = true;
+    if (options && options.tab) state.tab = options.tab;
+    applyAll();
+    syncUrl();
+  };
+
+  const focusEntity = (entityName) => {
+    const entity = getEntity(entityName);
+    if (!entity) return;
+    state.selectedEntity = entity.name;
+    state.selectedDocId = entity.docId;
+    state.pinned = true;
+    applyAll();
+    syncUrl();
+    const node = Array.from(document.querySelectorAll("[data-atlas-entity]")).find(
+      (el) => el.getAttribute("data-atlas-entity") === entity.name,
+    );
+    if (node) {
+      if (typeof node.scrollIntoView === "function") node.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+      toggleClass(node, "is-pulsed", true);
+      if (typeof setTimeout === "function") setTimeout(() => toggleClass(node, "is-pulsed", false), 900);
+    }
+  };
+
+  // Theme toggle (dark-first)
+  const html = document.documentElement;
+  const themeBtn = document.querySelector("[data-viewer-theme]");
+  const syncThemeBtn = () => {
+    if (!themeBtn) return;
+    const dark = html.dataset.theme !== "light";
+    themeBtn.textContent = dark ? "Light" : "Dark";
+    themeBtn.setAttribute("aria-pressed", String(dark));
+  };
+  syncThemeBtn();
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      html.dataset.theme = html.dataset.theme === "light" ? "dark" : "light";
+      try { localStorage.setItem("cm-theme", html.dataset.theme); } catch {}
+      syncThemeBtn();
+    });
+  }
+
+  // Modal helpers (+ 仕様を追加 / 編集)
+  const modal = document.querySelector("[data-atlas-modal]");
+  const form = document.querySelector("[data-atlas-form]");
+  const modalError = document.querySelector("[data-atlas-modal-error]");
+  const modalTitle = document.querySelector("[data-atlas-modal-title]");
+
+  const openModal = (docToEdit) => {
+    if (!modal || !form) return;
+    state.modalEditId = docToEdit ? docToEdit.id : null;
+    if (modalTitle) modalTitle.textContent = docToEdit ? "仕様を編集" : "仕様を追加";
+    if (modalError) { modalError.hidden = true; modalError.textContent = ""; }
+    const setVal = (name, val) => { const el = form.querySelector('[name="' + name + '"]'); if (el) el.value = val; };
+    setVal("id", docToEdit ? docToEdit.id : "");
+    const idInput = form.querySelector('[name="id"]');
+    if (idInput) idInput.readOnly = Boolean(docToEdit);
+    setVal("title", docToEdit ? docToEdit.title : "");
+    setVal("category", docToEdit ? docToEdit.category : "spec");
+    setVal("status", docToEdit ? docToEdit.status : "active");
+    setVal("summary", docToEdit ? docToEdit.summary : "");
+    setVal("tags", docToEdit ? (docToEdit.tags || []).join(", ") : "");
+    setVal("body", docToEdit ? docToEdit.body : "");
+    setVal("expectedUpdatedAt", docToEdit ? docToEdit.updatedAt : "");
+    modal.hidden = false;
+  };
+  const closeModal = () => { if (modal) modal.hidden = true; };
+
+  // Refresh from /api/atlas
+  const liveBadge = document.querySelector("[data-viewer-live]");
+  const indexStatus = document.querySelector("[data-atlas-index-status]");
+  const updatedAtEl = document.querySelector("[data-atlas-updated-at]");
+  const setLive = (text, liveState) => {
+    if (liveBadge) { liveBadge.textContent = text; liveBadge.setAttribute("data-state", liveState); }
+    if (indexStatus) {
+      indexStatus.textContent = liveState === "error" ? "監視停止" : "索引は最新";
+      indexStatus.setAttribute("data-state", liveState === "error" ? "error" : "ok");
+    }
+  };
+  const stampUpdated = () => {
+    if (!updatedAtEl) return;
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    updatedAtEl.textContent = "更新 " + pad(now.getHours()) + ":" + pad(now.getMinutes()) + ":" + pad(now.getSeconds());
+  };
+
+  let refreshing = false;
+  let pendingRefresh = false;
+  const refreshAtlas = async (selectAfterId) => {
+    if (refreshing) { pendingRefresh = true; return; }
+    refreshing = true;
+    try {
+      const response = await fetch("/api/atlas", { cache: "no-store", headers: { accept: "application/json" } });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      snapshot = await response.json();
+      if (selectAfterId) {
+        state.selectedDocId = selectAfterId;
+        const linked = getEntityForDoc(selectAfterId);
+        state.selectedEntity = linked ? linked.name : null;
+        state.pinned = true;
+      }
+      ensureValidSelection();
+      const alertBox = document.querySelector("[data-viewer-alert]");
+      if (alertBox) {
+        const warnings = snapshot.warnings || [];
+        if (warnings.length === 0) {
+          alertBox.innerHTML = "";
+        } else {
+          const noun = warnings.length === 1 ? "file was" : "files were";
+          const items = warnings.map((w) => {
+            const details = w.issues && w.issues.length > 0
+              ? " (" + w.issues.map((i) => "<code>" + esc(i.path) + "</code>: " + esc(i.message)).join("; ") + ")"
+              : "";
+            return "<li><code>" + esc(w.file) + "</code> — " + esc(w.message) + details + "</li>";
+          }).join("");
+          alertBox.innerHTML = '<div class="viewer-alert viewer-warning" role="alert"><p><strong>warning</strong> ' + warnings.length + " " + noun + " skipped while loading documents.</p><ul>" + items + "</ul></div>";
+        }
+      }
+      renderIndexContent();
+      renderCanvasContent();
+      renderDocsArticles();
+      applyModeUi();
+      applyAll();
+      if (selectAfterId) syncUrl();
+      stampUpdated();
+      setLive("Live", "on");
+    } catch {
+      setLive("更新失敗", "error");
+    } finally {
+      refreshing = false;
+      if (pendingRefresh) { pendingRefresh = false; refreshAtlas(); }
+    }
+  };
+
+  // Drag state for ER nodes
+  let drag = null;
+  let suppressEntityClickName = null;
+  document.addEventListener("pointerdown", (event) => {
+    const node = closest(event.target, "[data-atlas-entity]");
+    if (!node || event.button > 0) return;
+    const name = node.getAttribute("data-atlas-entity");
+    const entity = getEntity(name);
+    if (!entity) return;
+    const pos = getPosition(entity);
+    drag = { name, node, startX: event.clientX, startY: event.clientY, origX: pos.x, origY: pos.y, moved: false };
+  });
+  document.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+    drag.moved = true;
+    const nextX = Math.max(12, Math.round(drag.origX + dx));
+    const nextY = Math.max(12, Math.round(drag.origY + dy));
+    state.positions.set(drag.name, { x: nextX, y: nextY });
+    drag.node.style.left = nextX + "px";
+    drag.node.style.top = nextY + "px";
+    const svg = document.querySelector("[data-atlas-edges]");
+    if (svg) svg.innerHTML = buildEdgesSvg();
+    applyHoverAndCanvasHighlight();
+  });
+  document.addEventListener("pointerup", () => {
+    if (drag && drag.moved) {
+      const draggedName = drag.name;
+      suppressEntityClickName = draggedName;
+      if (typeof setTimeout === "function") {
+        setTimeout(() => {
+          if (suppressEntityClickName === draggedName) suppressEntityClickName = null;
+        }, 0);
+      }
+    }
+    drag = null;
+  });
+
+  // Hover & Focus events for ER nodes (PRIMARY INTERACTION)
+  document.addEventListener("mouseover", (event) => {
+    const node = closest(event.target, "[data-atlas-entity]");
+    if (!node) return;
+    const name = node.getAttribute("data-atlas-entity");
+    if (state.hoveredEntity === name) return;
+    state.hoveredEntity = name;
+    applyHoverAndCanvasHighlight();
+    applyLeftPane();
+    applyRightPane();
+  });
+  document.addEventListener("mouseout", (event) => {
+    const node = closest(event.target, "[data-atlas-entity]");
+    if (!node) return;
+    const related = closest(event.relatedTarget, "[data-atlas-entity]");
+    if (related === node) return;
+    state.hoveredEntity = null;
+    applyHoverAndCanvasHighlight();
+    applyLeftPane();
+    applyRightPane();
+  });
+  document.addEventListener("focusin", (event) => {
+    const node = closest(event.target, "[data-atlas-entity]");
+    if (!node) return;
+    state.hoveredEntity = node.getAttribute("data-atlas-entity");
+    applyHoverAndCanvasHighlight();
+    applyLeftPane();
+    applyRightPane();
+  });
+
+  // Search & filter inputs
+  document.addEventListener("input", (event) => {
+    const target = event.target;
+    if (target && typeof target.matches === "function" && target.matches("[data-cm-search]")) {
+      state.q = target.value || "";
+      applyLeftPane();
+      applyHoverAndCanvasHighlight();
+    }
+  });
+  document.addEventListener("change", (event) => {
+    const target = event.target;
+    if (target && typeof target.matches === "function" && target.matches('[data-cm-filter="category"]')) {
+      state.category = target.value || "";
+      applyLeftPane();
+    }
+  });
+
+  // Click delegation
+  document.addEventListener("click", (event) => {
+    const erNode = closest(event.target, "[data-atlas-entity]");
+    if (erNode) {
+      const entityName = erNode.getAttribute("data-atlas-entity");
+      if (suppressEntityClickName === entityName) {
+        suppressEntityClickName = null;
+        return;
+      }
+      const docId = erNode.getAttribute("data-atlas-doc");
+      if (docId) selectDoc(docId, { entity: entityName });
+      return;
+    }
+    const indexBtn = closest(event.target, "[data-cm-select]");
+    if (indexBtn) {
+      selectDoc(indexBtn.getAttribute("data-cm-select"));
+      return;
+    }
+    const scopeBtn = closest(event.target, "[data-atlas-scope]");
+    if (scopeBtn) {
+      state.scope = scopeBtn.getAttribute("data-atlas-scope") || "all";
+      applyLeftPane();
+      return;
+    }
+    const modeBtn = closest(event.target, "button[data-atlas-mode]");
+    if (modeBtn) {
+      state.mode = modeBtn.getAttribute("data-atlas-mode") || "context";
+      applyModeUi();
+      applyHoverAndCanvasHighlight();
+      syncUrl();
+      return;
+    }
+    const tabBtn = closest(event.target, "[data-atlas-tab]");
+    if (tabBtn) {
+      state.tab = tabBtn.getAttribute("data-atlas-tab") || "spec";
+      applyRightPane();
+      syncUrl();
+      return;
+    }
+    const diagSummary = closest(event.target, "[data-atlas-diag-summary]");
+    if (diagSummary) {
+      state.tab = "diagnostics";
+      applyRightPane();
+      syncUrl();
+      return;
+    }
+    const wikiLink = closest(event.target, "a[data-cm-doc-link]");
+    if (wikiLink) {
+      const docId = wikiLink.getAttribute("data-cm-doc-link");
+      if (docId && getDocItem(docId)) {
+        event.preventDefault();
+        selectDoc(docId, { tab: "spec" });
+      }
+      return;
+    }
+    const backlinkBtn = closest(event.target, "[data-atlas-backlink-doc]");
+    if (backlinkBtn) {
+      selectDoc(backlinkBtn.getAttribute("data-atlas-backlink-doc"), { tab: "spec" });
+      return;
+    }
+    const diagDocBtn = closest(event.target, "[data-atlas-diag-doc]");
+    if (diagDocBtn) {
+      selectDoc(diagDocBtn.getAttribute("data-atlas-diag-doc"), { tab: "spec" });
+      return;
+    }
+    const rawToggle = closest(event.target, "[data-atlas-toggle-raw]");
+    if (rawToggle) {
+      state.rawMode = !state.rawMode;
+      applyRightPane();
+      return;
+    }
+    const unpinBtn = closest(event.target, "[data-atlas-unpin]");
+    if (unpinBtn) {
+      state.pinned = false;
+      applyRightPane();
+      applyHoverAndCanvasHighlight();
+      return;
+    }
+    const focusBtn = closest(event.target, "[data-atlas-focus-entity]");
+    if (focusBtn) {
+      const item = getDocItem(activePreviewDocId());
+      const linked = item ? getEntityForDoc(item.document.id) : null;
+      if (linked) focusEntity(linked.name);
+      return;
+    }
+    const resetBtn = closest(event.target, "[data-atlas-reset-layout]");
+    if (resetBtn) {
+      state.positions.clear();
+      renderCanvasContent();
+      applyHoverAndCanvasHighlight();
+      return;
+    }
+    const refreshBtn = closest(event.target, "[data-atlas-refresh]");
+    if (refreshBtn) {
+      refreshAtlas();
+      return;
+    }
+    const openAddBtn = closest(event.target, "[data-atlas-open-modal]");
+    if (openAddBtn) {
+      openModal(null);
+      return;
+    }
+    const editBtn = closest(event.target, "[data-atlas-edit-doc]");
+    if (editBtn) {
+      const item = getDocItem(activePreviewDocId());
+      if (item) openModal(item.document);
+      return;
+    }
+    const closeBtn = closest(event.target, "[data-atlas-close-modal]");
+    if (closeBtn) {
+      closeModal();
+      return;
+    }
+    const insertErBtn = closest(event.target, "[data-atlas-insert-er]");
+    if (insertErBtn && form) {
+      const bodyEl = form.querySelector('[name="body"]');
+      if (bodyEl) {
+        const tpl = '\\n\\n\`\`\`er\\n{"name":"NewEntity","kind":"table","logicalName":"新規エンティティ","summary":"概要","fields":[{"name":"id","logicalName":"ID","type":"varchar(80)","key":"pk","nullable":false,"description":"主キー"}],"relations":[]}\\n\`\`\`';
+        bodyEl.value = (bodyEl.value || "") + tpl;
+      }
+      return;
+    }
+    const tocLink = closest(event.target, "a[data-cm-toc]");
+    if (tocLink) {
+      const heading = document.getElementById((tocLink.getAttribute("href") || "").slice(1));
+      if (heading) {
+        event.preventDefault();
+        heading.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }
+  });
+
+  if (form) {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (modalError) { modalError.hidden = true; modalError.textContent = ""; }
+      const getVal = (name) => { const el = form.querySelector('[name="' + name + '"]'); return el ? el.value : ""; };
+      const tagsRaw = getVal("tags").split(",").map((t) => t.trim()).filter(Boolean);
+      const bodyPayload = {
+        id: getVal("id").trim(),
+        title: getVal("title").trim(),
+        category: getVal("category"),
+        status: getVal("status"),
+        summary: getVal("summary"),
+        tags: tagsRaw,
+        body: getVal("body"),
+      };
+      const expected = getVal("expectedUpdatedAt").trim();
+      if (state.modalEditId && expected) bodyPayload.expectedUpdatedAt = expected;
+      try {
+        const res = await fetch("/api/documents", {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = data && data.error ? data.error.message : "保存に失敗しました。";
+          if (modalError) { modalError.textContent = msg; modalError.hidden = false; }
+          return;
+        }
+        closeModal();
+        await refreshAtlas(data.document ? data.document.id : bodyPayload.id);
+      } catch (error) {
+        if (modalError) { modalError.textContent = String(error); modalError.hidden = false; }
+      }
+    });
+  }
+
+  // Initial sync
+  applyModeUi();
+  applyAll();
+  stampUpdated();
+
+  // SSE live refresh
+  if (typeof EventSource === "undefined") {
+    setLive("Live不可", "off");
+    return;
+  }
   let connectedBefore = false;
   const events = new EventSource("/api/events");
   events.addEventListener("ready", (event) => {
     let watching = true;
     try { watching = JSON.parse(event.data || "{}").watching !== false; } catch {}
     if (!watching) {
-      setLive("Watcher stopped", "error");
+      setLive("監視停止", "error");
     } else {
       setLive("Live", "on");
-      if (connectedBefore) refresh();
+      if (connectedBefore) refreshAtlas();
     }
     connectedBefore = true;
   });
-  events.addEventListener("watcher_error", () => setLive("Watcher stopped", "error"));
-  events.addEventListener("error", () => setLive("Reconnecting…", "off"));
-  events.addEventListener("change", refresh);
+  events.addEventListener("watcher_error", () => setLive("監視停止", "error"));
+  events.addEventListener("error", () => setLive("再接続中…", "off"));
+  events.addEventListener("change", () => refreshAtlas());
 })();
 `.trim();

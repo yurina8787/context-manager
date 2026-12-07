@@ -3,7 +3,7 @@ import { request as httpRequest } from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FileDocumentRepository } from "../../src/adapters/fs/file-document-repository.js";
-import { type ViewerServer, createViewerServer } from "../../src/adapters/http/viewer-server.js";
+import { MAX_POST_BODY_BYTES, type ViewerServer, createViewerServer } from "../../src/adapters/http/viewer-server.js";
 import { ContextService } from "../../src/app/context-service.js";
 import type { DocumentRepository } from "../../src/domain/ports.js";
 import { err, ioError } from "../../src/domain/types.js";
@@ -104,11 +104,12 @@ function extractViewerAlert(html: string): string {
 }
 
 describe("viewer server", () => {
-  it("delegates rendering to ContextService without importing domain markdown or HTML renderers", () => {
+  it("delegates rendering to ContextService without importing domain markdown, graph, or HTML renderers", () => {
     const source = readFileSync(path.resolve("src/adapters/http/viewer-server.ts"), "utf8");
 
     expect(source).not.toMatch(/domain\/markdown/);
     expect(source).not.toMatch(/domain\/t3-html-renderer/);
+    expect(source).not.toMatch(/domain\/graph/);
   });
 
   it("binds to 127.0.0.1 on an ephemeral port", async () => {
@@ -279,5 +280,155 @@ describe("viewer server", () => {
     expect(alertHtml).toContain("io_error");
     expect(alertHtml).toContain("disk offline");
     expect(html).toContain("data-cm-root");
+  });
+
+  it("serves GET /api/atlas and honors query params doc, entity, mode, and tab on GET /", async () => {
+    const { url, service } = await start();
+    await service.upsertDocument({
+      id: documentId("order-spec"),
+      title: "Order Spec",
+      category: "spec",
+      body: [
+        "Links to [[architecture-overview]].",
+        "",
+        "```er",
+        JSON.stringify({
+          name: "Order",
+          kind: "table",
+          logicalName: "注文",
+          fields: [{ name: "id", type: "uuid", key: "pk", nullable: false }],
+          relations: [{ to: "MissingEntity", label: "references" }],
+        }),
+        "```",
+      ].join("\n"),
+    });
+
+    const atlasRes = await fetch(new URL("/api/atlas?entity=Order", url));
+    expect(atlasRes.status).toBe(200);
+    const snapshot = (await atlasRes.json()) as {
+      selectedId: string;
+      selectedEntity: string;
+      atlas: {
+        entities: Array<{ name: string }>;
+        backlinksByDoc: Record<string, Array<{ sourceDocId: string }>>;
+        diagnostics: Array<{ kind: string }>;
+      };
+    };
+    expect(snapshot.selectedId).toBe("order-spec");
+    expect(snapshot.selectedEntity).toBe("Order");
+    expect(snapshot.atlas.entities.map((e) => e.name)).toEqual(["Order"]);
+    expect(snapshot.atlas.backlinksByDoc["architecture-overview"]?.map((b) => b.sourceDocId)).toEqual(["order-spec"]);
+    expect(snapshot.atlas.diagnostics.map((d) => d.kind)).toContain("broken_relation");
+
+    const pageRes = await fetch(new URL("/?doc=order-spec&entity=Order&mode=physical&tab=backlinks", url));
+    const pageHtml = await pageRes.text();
+    expect(pageRes.status).toBe(200);
+    expect(pageHtml).toContain('data-atlas-mode="physical"');
+    expect(pageHtml).toContain('data-atlas-tab="backlinks"');
+    expect(pageHtml).toContain('data-atlas-entity="Order"');
+    expect(pageHtml).toContain("<th>物理型</th>");
+  });
+
+  it("supports POST /api/documents with creation, update, conflict detection, and SSE notification", async () => {
+    const { url, port } = await start();
+    const events = await openEvents(url);
+    await events.next("ready");
+
+    const createdRes = await fetch(new URL("/api/documents", url), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        origin: `http://127.0.0.1:${port}`,
+      },
+      body: JSON.stringify({
+        id: "payment-spec",
+        title: "Payment Spec",
+        category: "spec",
+        summary: "Handles payments.",
+        tags: ["billing"],
+        body: "> [!DECIDED]\n> Use idempotency keys.\n\nSee [[architecture-overview]].",
+      }),
+    });
+    expect(createdRes.status).toBe(201);
+    const created = (await createdRes.json()) as { change: string; document: { id: string; updatedAt: string } };
+    expect(created.change).toBe("created");
+    expect(created.document.id).toBe("payment-spec");
+    expect(await events.next("change")).toMatch(/data: \{"version":\d+\}/);
+
+    const updatedRes = await fetch(new URL("/api/documents", url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "payment-spec",
+        summary: "Handles card payments.",
+        expectedUpdatedAt: created.document.updatedAt,
+      }),
+    });
+    expect(updatedRes.status).toBe(200);
+    expect(((await updatedRes.json()) as { change: string }).change).toBe("updated");
+
+    const conflictRes = await fetch(new URL("/api/documents", url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "payment-spec",
+        summary: "Stale write",
+        expectedUpdatedAt: created.document.updatedAt,
+      }),
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(await conflictRes.json()).toMatchObject({ error: { kind: "conflict" } });
+  });
+
+  it("enforces Origin, Content-Type, body size, method, and schema security checks on POST /api/documents", async () => {
+    const { url, port } = await start();
+    const endpoint = new URL("/api/documents", url);
+
+    const evilOrigin = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://evil.example" },
+      body: JSON.stringify({ id: "x", title: "X" }),
+    });
+    const wrongPortOrigin = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: `http://127.0.0.1:${port === 65535 ? 65534 : port + 1}` },
+      body: JSON.stringify({ id: "x", title: "X" }),
+    });
+    const nullOrigin = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "null" },
+      body: JSON.stringify({ id: "x", title: "X" }),
+    });
+    const wrongContentType = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: JSON.stringify({ id: "x", title: "X" }),
+    });
+    const badJson = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{ not json",
+    });
+    const badSchema = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "../escape", title: "Bad" }),
+    });
+    const tooLarge = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "huge-doc", title: "Huge", body: "a".repeat(MAX_POST_BODY_BYTES + 128) }),
+    });
+    const deleteMethod = await fetch(endpoint, { method: "DELETE" });
+
+    expect(evilOrigin.status).toBe(403);
+    expect(wrongPortOrigin.status).toBe(403);
+    expect(nullOrigin.status).toBe(403);
+    expect(wrongContentType.status).toBe(415);
+    expect(badJson.status).toBe(400);
+    expect(badSchema.status).toBe(400);
+    expect(tooLarge.status).toBe(413);
+    expect(deleteMethod.status).toBe(405);
+    expect(deleteMethod.headers.get("allow")).toBe("GET, HEAD, POST");
   });
 });

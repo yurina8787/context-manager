@@ -4,14 +4,21 @@ import { type IncomingMessage, type Server, type ServerResponse, createServer } 
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { ContextService } from "../../app/context-service.js";
-import { LIMIT_MAX, parseDocumentId, parseDocumentQueryInput } from "../../contracts/schemas.js";
-import type { DomainError, Result } from "../../domain/types.js";
-import { renderViewerPage } from "./viewer-page.js";
+import {
+  LIMIT_MAX,
+  parseDocumentId,
+  parseDocumentQueryInput,
+  parseGetAtlasInput,
+  parseUpsertDocumentInput,
+} from "../../contracts/schemas.js";
+import { BODY_MAX_LENGTH, type DomainError, type Result } from "../../domain/types.js";
+import { type AtlasDetailTab, type AtlasViewMode, renderViewerPage } from "./viewer-page.js";
 
 export const VIEWER_HOST = "127.0.0.1";
 const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const CHANGE_DEBOUNCE_MS = 100;
 const HEARTBEAT_MS = 25_000;
+export const MAX_POST_BODY_BYTES = BODY_MAX_LENGTH + 32_768;
 
 const PAGE_CSP = [
   "default-src 'none'",
@@ -46,7 +53,7 @@ export interface ViewerServer {
 export function createViewerServer(options: ViewerServerOptions): ViewerServer {
   const { service } = options;
   const docsDir = path.resolve(options.docsDir);
-  const title = options.title ?? "Context documents";
+  const title = options.title ?? "Context Atlas";
   const clients = new Set<ServerResponse>();
   let version = 0;
   let watching = false;
@@ -71,13 +78,36 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
 
   const routes = async (request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> => {
     if (url.pathname === "/") {
-      const view = await service.renderT3Fragment({ limit: LIMIT_MAX, title });
+      const rawDoc = url.searchParams.get("doc");
+      const parsedDoc = rawDoc !== null && rawDoc !== "" ? parseDocumentId(rawDoc) : undefined;
+      const selectedId = parsedDoc !== undefined && parsedDoc.ok ? parsedDoc.value : undefined;
+      const rawEntity = url.searchParams.get("entity")?.trim();
+      const selectedEntity = rawEntity !== undefined && rawEntity !== "" && rawEntity.length <= 120 ? rawEntity : undefined;
+      const initialMode = parseViewMode(url.searchParams.get("mode"));
+      const initialTab = parseDetailTab(url.searchParams.get("tab"));
+
+      let atlas = await service.getAtlas({
+        limit: LIMIT_MAX,
+        title,
+        ...(selectedId !== undefined ? { selectedId } : {}),
+        ...(selectedEntity !== undefined ? { selectedEntity } : {}),
+      });
+      if (!atlas.ok && atlas.error.kind === "not_found" && selectedId !== undefined) {
+        atlas = await service.getAtlas({
+          limit: LIMIT_MAX,
+          title,
+          ...(selectedEntity !== undefined ? { selectedEntity } : {}),
+        });
+      }
+
       const page = renderViewerPage({
         title,
         docsDir,
-        ...(view.ok ? { fragment: view.value.fragment, warnings: view.value.warnings } : { error: view.error }),
+        initialMode,
+        initialTab,
+        ...(atlas.ok ? { snapshot: atlas.value, warnings: atlas.value.warnings } : { error: atlas.error }),
       });
-      send(response, view.ok ? 200 : STATUS_BY_KIND[view.error.kind], "text/html; charset=utf-8", page, {
+      send(response, atlas.ok ? 200 : STATUS_BY_KIND[atlas.error.kind], "text/html; charset=utf-8", page, {
         "content-security-policy": PAGE_CSP,
       });
       return;
@@ -98,7 +128,16 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       request.on("close", () => clients.delete(response));
       return;
     }
+    if (url.pathname === "/api/atlas") {
+      const parsed = parseGetAtlasInput(atlasQueryInput(url.searchParams));
+      sendResult(response, parsed.ok ? await service.getAtlas(parsed.value) : parsed);
+      return;
+    }
     if (url.pathname === "/api/documents") {
+      if (request.method === "POST") {
+        await handlePostDocument(request, response, service, onFileChange);
+        return;
+      }
       const query = parseDocumentQueryInput(queryInput(url.searchParams));
       sendResult(response, query.ok ? await service.listDocuments(query.value) : query);
       return;
@@ -128,11 +167,19 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       sendJson(response, 403, { error: { kind: "forbidden", message: "The viewer only answers to localhost." } });
       return;
     }
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      sendJson(response, 405, { error: { kind: "method_not_allowed", message: "Only GET is supported." } }, { allow: "GET, HEAD" });
+    const url = new URL(request.url ?? "/", "http://localhost");
+    const allowsPost = url.pathname === "/api/documents";
+    const allowedMethod =
+      request.method === "GET" || request.method === "HEAD" || (allowsPost && request.method === "POST");
+    if (!allowedMethod) {
+      sendJson(
+        response,
+        405,
+        { error: { kind: "method_not_allowed", message: allowsPost ? "Only GET and POST are supported." : "Only GET is supported." } },
+        { allow: allowsPost ? "GET, HEAD, POST" : "GET, HEAD" },
+      );
       return;
     }
-    const url = new URL(request.url ?? "/", "http://localhost");
     routes(request, response, url).catch((error: unknown) => {
       if (!response.headersSent) {
         sendJson(response, 500, { error: { kind: "io_error", message: error instanceof Error ? error.message : String(error) } });
@@ -188,6 +235,95 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
   };
 }
 
+async function handlePostDocument(
+  request: IncomingMessage,
+  response: ServerResponse,
+  service: ContextService,
+  onMutation: () => void,
+): Promise<void> {
+  if (!isAllowedOrigin(request.headers.origin, request.headers.host)) {
+    sendJson(response, 403, { error: { kind: "forbidden", message: "Cross-origin requests are not allowed." } });
+    return;
+  }
+  if (!isJsonContentType(request.headers["content-type"])) {
+    sendJson(response, 415, { error: { kind: "unsupported_media_type", message: "Content-Type must be application/json." } });
+    return;
+  }
+  const rawBody = await readBodyLimited(request, MAX_POST_BODY_BYTES);
+  if (!rawBody.ok) {
+    sendJson(response, 413, {
+      error: { kind: "payload_too_large", message: `Request body exceeds the ${MAX_POST_BODY_BYTES}-byte limit.` },
+    });
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody.body);
+  } catch {
+    sendJson(response, 400, {
+      error: { kind: "validation_error", message: "Request body must be valid JSON.", issues: [] },
+    });
+    return;
+  }
+  const command = parseUpsertDocumentInput(parsed);
+  if (!command.ok) {
+    sendResult(response, command);
+    return;
+  }
+  const result = await service.upsertDocument(command.value);
+  if (!result.ok) {
+    sendResult(response, result);
+    return;
+  }
+  if (result.value.change !== "unchanged") {
+    onMutation();
+  }
+  sendJson(response, result.value.change === "created" ? 201 : 200, result.value);
+}
+
+function readBodyLimited(
+  request: IncomingMessage,
+  maxBytes: number,
+): Promise<{ readonly ok: true; readonly body: string } | { readonly ok: false }> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let tooLarge = false;
+    const hardStop = maxBytes * 4;
+
+    request.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        if (total > hardStop) {
+          request.destroy();
+          resolve({ ok: false });
+        }
+        return;
+      }
+      chunks.push(buf);
+    });
+    request.on("end", () => {
+      if (tooLarge) {
+        resolve({ ok: false });
+      } else {
+        resolve({ ok: true, body: Buffer.concat(chunks).toString("utf8") });
+      }
+    });
+    request.on("error", reject);
+  });
+}
+
+function parseViewMode(raw: string | null): AtlasViewMode {
+  return raw === "logical" || raw === "physical" ? raw : "context";
+}
+
+function parseDetailTab(raw: string | null): AtlasDetailTab {
+  return raw === "backlinks" || raw === "diagnostics" ? raw : "spec";
+}
+
 function queryInput(params: URLSearchParams): Record<string, unknown> {
   const tags = params.getAll("tag");
   const limit = params.get("limit");
@@ -211,6 +347,23 @@ function queryInput(params: URLSearchParams): Record<string, unknown> {
   return input;
 }
 
+function atlasQueryInput(params: URLSearchParams): Record<string, unknown> {
+  const input = queryInput(params);
+  const doc = params.get("doc");
+  if (doc !== null && doc !== "") {
+    input.selectedId = doc;
+  }
+  const entity = params.get("entity");
+  if (entity !== null && entity !== "") {
+    input.selectedEntity = entity;
+  }
+  const title = params.get("title");
+  if (title !== null && title !== "") {
+    input.title = title;
+  }
+  return input;
+}
+
 function isAllowedHost(host: string | undefined): boolean {
   if (host === undefined) {
     return false;
@@ -220,6 +373,34 @@ function isAllowedHost(host: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+function isAllowedOrigin(origin: string | undefined, host: string | undefined): boolean {
+  if (origin === undefined) {
+    return true;
+  }
+  if (host === undefined) {
+    return false;
+  }
+  try {
+    const parsedOrigin = new URL(origin);
+    const parsedHost = new URL(`http://${host}`);
+    return (
+      parsedOrigin.protocol === "http:" &&
+      ALLOWED_HOSTNAMES.has(parsedOrigin.hostname) &&
+      parsedOrigin.host === parsedHost.host
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isJsonContentType(contentType: string | undefined): boolean {
+  if (contentType === undefined) {
+    return false;
+  }
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
 }
 
 function send(
