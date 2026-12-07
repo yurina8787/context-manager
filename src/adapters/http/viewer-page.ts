@@ -1,10 +1,11 @@
 import { escapeHtml } from "../../domain/html.js";
-import type { DomainError } from "../../domain/types.js";
+import type { DocumentWarning, DomainError } from "../../domain/types.js";
 
 export interface ViewerPageInput {
   readonly title: string;
   readonly docsDir: string;
   readonly fragment: string;
+  readonly warnings?: readonly DocumentWarning[];
   readonly error?: DomainError;
 }
 
@@ -13,6 +14,12 @@ export interface ViewerPageInput {
  * adds a theme toggle, and swaps in fresh content whenever `/api/events` reports a change.
  */
 export function renderViewerPage(input: ViewerPageInput): string {
+  const alerts = [
+    input.error === undefined ? "" : renderError(input.error),
+    input.warnings !== undefined && input.warnings.length > 0 ? renderWarnings(input.warnings) : "",
+  ]
+    .filter((part) => part !== "")
+    .join("\n");
   return [
     "<!doctype html>",
     '<html lang="en">',
@@ -33,7 +40,7 @@ export function renderViewerPage(input: ViewerPageInput): string {
     '<button type="button" class="viewer-theme" data-viewer-theme aria-label="Toggle dark mode">Theme</button>',
     "</div>",
     "</header>",
-    `<div data-viewer-alert>${input.error === undefined ? "" : renderError(input.error)}</div>`,
+    `<div data-viewer-alert>${alerts}</div>`,
     input.fragment,
     "</div>",
     `<script>${VIEWER_SCRIPT}</script>`,
@@ -49,6 +56,18 @@ function renderError(error: DomainError): string {
       ? `<ul>${error.issues.map((issue) => `<li><code>${escapeHtml(issue.path)}</code> ${escapeHtml(issue.message)}</li>`).join("")}</ul>`
       : "";
   return `<div class="viewer-alert" role="alert"><p><strong>${escapeHtml(error.kind)}</strong> ${escapeHtml(error.message)}</p>${issues}</div>`;
+}
+
+function renderWarnings(warnings: readonly DocumentWarning[]): string {
+  const noun = warnings.length === 1 ? "file was" : "files were";
+  const items = warnings.map((warning) => {
+    const details =
+      warning.issues !== undefined && warning.issues.length > 0
+        ? ` (${warning.issues.map((issue) => `<code>${escapeHtml(issue.path)}</code>: ${escapeHtml(issue.message)}`).join("; ")})`
+        : "";
+    return `<li><code>${escapeHtml(warning.file)}</code> — ${escapeHtml(warning.message)}${details}</li>`;
+  });
+  return `<div class="viewer-alert viewer-warning" role="alert"><p><strong>warning</strong> ${warnings.length} ${noun} skipped while loading documents.</p><ul>${items.join("")}</ul></div>`;
 }
 
 const THEME_BOOTSTRAP = `
@@ -99,9 +118,11 @@ body { margin: 0; background: var(--background); color: var(--foreground); font-
 .viewer-theme { font: inherit; color: var(--foreground); background: transparent; border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 12px; cursor: pointer; }
 .viewer-theme:focus-visible { outline: 2px solid var(--muted-foreground); outline-offset: 1px; }
 .viewer-alert { margin: 0 0 16px; padding: 12px 16px; border: 1px solid #dc2626; border-radius: var(--radius); background: var(--card); font-size: 14px; }
+.viewer-warning { border-color: #d97706; }
 .viewer-alert p { margin: 0; }
 .viewer-alert ul { margin: 8px 0 0; padding-left: 1.2em; }
 .viewer-alert code { font-family: var(--font-mono); font-size: 12px; }
+.viewer .cm-warnings { display: none; }
 `.trim();
 
 const VIEWER_SCRIPT = `

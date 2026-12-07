@@ -17,6 +17,7 @@ import {
   type ContextDocument,
   type DocumentId,
   type DocumentSummary,
+  type DocumentWarning,
   type Result,
   conflict,
   err,
@@ -41,6 +42,7 @@ export interface DocumentListing {
   readonly total: number;
   /** Counts over every stored document. */
   readonly facets: DocumentFacets;
+  readonly warnings: readonly DocumentWarning[];
 }
 
 export type UpsertChange = "created" | "updated" | "unchanged";
@@ -55,6 +57,7 @@ export interface RenderedT3View {
   readonly html: string;
   readonly documentCount: number;
   readonly selectedId: DocumentId | null;
+  readonly warnings: readonly DocumentWarning[];
 }
 
 export const DEFAULT_VIEW_TITLE = "Context documents";
@@ -74,15 +77,16 @@ export class ContextService {
     if (!query.ok) {
       return query;
     }
-    const documents = await this.#repository.list();
-    if (!documents.ok) {
-      return documents;
+    const listed = await this.#repository.list();
+    if (!listed.ok) {
+      return listed;
     }
-    const result = searchDocuments(documents.value, query.value);
+    const result = searchDocuments(listed.value.documents, query.value);
     return ok({
       items: result.hits.map((hit) => ({ ...toSummary(hit.document), score: hit.score })),
       total: result.total,
-      facets: countFacets(documents.value),
+      facets: countFacets(listed.value.documents),
+      warnings: listed.value.warnings,
     });
   }
 
@@ -147,7 +151,14 @@ export class ContextService {
     if (sameContent(current, merged)) {
       return ok({ change: "unchanged", document: current });
     }
-    const updated = await this.#repository.save({ ...merged, updatedAt: this.#clock.nowIso() });
+    let updatedAt = this.#clock.nowIso();
+    if (updatedAt === current.updatedAt) {
+      updatedAt = new Date(Date.parse(current.updatedAt) + 1).toISOString();
+    }
+    const updated = await this.#repository.save(
+      { ...merged, updatedAt },
+      expectedUpdatedAt === undefined ? undefined : { expectedUpdatedAt },
+    );
     return updated.ok ? ok({ change: "updated", document: updated.value }) : updated;
   }
 
@@ -170,19 +181,20 @@ export class ContextService {
     if (!all.ok) {
       return all;
     }
+    const { documents: allDocuments, warnings } = all.value;
     const { selectedId, title = DEFAULT_VIEW_TITLE } = parsed.value;
     const query = toDocumentQuery({ ...parsed.value, limit: parsed.value.limit ?? DEFAULT_VIEW_LIMIT });
-    const documents = searchDocuments(all.value, query).hits.map((hit) => hit.document);
+    const documents = searchDocuments(allDocuments, query).hits.map((hit) => hit.document);
     if (selectedId === undefined) {
-      return ok({ title, documents });
+      return ok({ title, documents, warnings });
     }
     if (documents.some((document) => document.id === selectedId)) {
-      return ok({ title, documents, selectedId });
+      return ok({ title, documents, selectedId, warnings });
     }
-    const selected = all.value.find((document) => document.id === selectedId);
+    const selected = allDocuments.find((document) => document.id === selectedId);
     return selected === undefined
       ? err(notFound(selectedId))
-      : ok({ title, documents: [selected, ...documents], selectedId });
+      : ok({ title, documents: [selected, ...documents], selectedId, warnings });
   }
 
   async renderT3View(input?: unknown): Promise<Result<RenderedT3View>> {
@@ -204,6 +216,7 @@ export class ContextService {
       html,
       documentCount: view.value.documents.length,
       selectedId: resolveSelectedId(view.value) ?? null,
+      warnings: view.value.warnings,
     });
   }
 }

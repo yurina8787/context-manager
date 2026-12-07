@@ -25,6 +25,20 @@ export interface ValidationIssue {
   readonly message: string;
 }
 
+export type DocumentWarningKind = "invalid_filename" | "invalid_document";
+
+export interface DocumentWarning {
+  readonly file: string;
+  readonly kind: DocumentWarningKind;
+  readonly message: string;
+  readonly issues?: readonly ValidationIssue[];
+}
+
+export interface DocumentListResult {
+  readonly documents: readonly ContextDocument[];
+  readonly warnings: readonly DocumentWarning[];
+}
+
 export type DomainError =
   | { readonly kind: "not_found"; readonly message: string; readonly id: string }
   | { readonly kind: "validation_error"; readonly message: string; readonly issues: readonly ValidationIssue[] }

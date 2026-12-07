@@ -1,8 +1,11 @@
-import type { DocumentRepository } from "../../domain/ports.js";
+import { parseDocumentMarkdown, serializeDocumentMarkdown } from "../../domain/markdown.js";
+import type { DocumentRepository, SaveOptions } from "../../domain/ports.js";
 import {
   type ContextDocument,
   type DocumentId,
+  type DocumentListResult,
   type Result,
+  conflict,
   err,
   isDocumentId,
   notFound,
@@ -19,8 +22,11 @@ export class InMemoryDocumentRepository implements DocumentRepository {
     }
   }
 
-  async list(): Promise<Result<readonly ContextDocument[]>> {
-    return ok([...this.#documents.values()].sort((left, right) => (left.id < right.id ? -1 : 1)));
+  async list(): Promise<Result<DocumentListResult>> {
+    const documents = [...this.#documents.values()].sort((left, right) =>
+      left.id < right.id ? -1 : left.id > right.id ? 1 : 0,
+    );
+    return ok({ documents, warnings: [] });
   }
 
   async getById(id: DocumentId): Promise<Result<ContextDocument>> {
@@ -32,12 +38,25 @@ export class InMemoryDocumentRepository implements DocumentRepository {
     return document === undefined ? err(notFound(id)) : ok(document);
   }
 
-  async save(document: ContextDocument): Promise<Result<ContextDocument>> {
+  async save(document: ContextDocument, options?: SaveOptions): Promise<Result<ContextDocument>> {
     const invalid = checkId(document.id);
     if (invalid !== undefined) {
       return invalid;
     }
-    const stored = freeze(document);
+    const parsed = parseDocumentMarkdown(serializeDocumentMarkdown(document));
+    if (!parsed.ok) {
+      return parsed;
+    }
+    if (options?.expectedUpdatedAt !== undefined) {
+      const current = this.#documents.get(document.id);
+      if (current?.updatedAt !== options.expectedUpdatedAt) {
+        const actual = current === undefined ? "does not exist" : `was last updated at ${current.updatedAt}`;
+        return err(
+          conflict(document.id, `Document "${document.id}" ${actual}; expected updatedAt ${options.expectedUpdatedAt}.`),
+        );
+      }
+    }
+    const stored = freeze(parsed.value);
     this.#documents.set(stored.id, stored);
     return ok(stored);
   }

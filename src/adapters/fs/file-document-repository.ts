@@ -2,12 +2,14 @@ import { randomBytes } from "node:crypto";
 import { type FileHandle, mkdir, open, readFile, readdir, rename, rm, unlink } from "node:fs/promises";
 import path from "node:path";
 import { parseDocumentMarkdown, serializeDocumentMarkdown } from "../../domain/markdown.js";
-import type { DocumentRepository } from "../../domain/ports.js";
+import type { DocumentRepository, SaveOptions } from "../../domain/ports.js";
 import {
   type ContextDocument,
   type DocumentId,
+  type DocumentListResult,
+  type DocumentWarning,
   type Result,
-  type ValidationIssue,
+  conflict,
   err,
   ioError,
   isDocumentId,
@@ -20,54 +22,67 @@ const EXTENSION = ".md";
 
 /**
  * Stores each document as `<rootDir>/<id>.md`. Writes go to a temp file in the same directory and are
- * renamed into place, so readers never observe a partially written document.
+ * renamed into place, so readers never observe a partially written document. Per-id writes and deletes
+ * are serialized so optimistic concurrency checks (`expectedUpdatedAt`) are race-free.
  */
 export class FileDocumentRepository implements DocumentRepository {
   readonly rootDir: string;
+  readonly #locks = new Map<string, Promise<void>>();
 
   constructor(rootDir: string) {
     this.rootDir = path.resolve(rootDir);
   }
 
-  async list(): Promise<Result<readonly ContextDocument[]>> {
-    let names: string[];
+  async list(): Promise<Result<DocumentListResult>> {
+    let files: string[];
     try {
       const entries = await readdir(this.rootDir, { withFileTypes: true });
-      names = entries
-        .filter((entry) => !entry.isDirectory() && entry.name.endsWith(EXTENSION))
-        .map((entry) => entry.name.slice(0, -EXTENSION.length))
-        .filter((name) => isDocumentId(name))
-        .sort();
+      files = entries
+        .filter((entry) => !entry.isDirectory() && !entry.name.startsWith(".") && entry.name.endsWith(EXTENSION))
+        .map((entry) => entry.name)
+        .sort(compareStrings);
     } catch (error) {
       return errorCode(error) === "ENOENT"
-        ? ok([])
+        ? ok({ documents: [], warnings: [] })
         : err(ioError(`Could not list ${this.rootDir}: ${describe(error)}`));
     }
 
     const documents: ContextDocument[] = [];
-    const issues: ValidationIssue[] = [];
-    for (const name of names) {
+    const warnings: DocumentWarning[] = [];
+    for (const file of files) {
+      const name = file.slice(0, -EXTENSION.length);
+      if (!isDocumentId(name)) {
+        warnings.push({
+          file,
+          kind: "invalid_filename",
+          message: `Skipped "${file}": filename stem "${name}" must be lowercase kebab-case.`,
+        });
+        continue;
+      }
       const result = await this.#read(name);
       if (result.ok) {
         documents.push(result.value);
       } else if (result.error.kind === "validation_error") {
-        issues.push(...result.error.issues.map((issue) => ({ ...issue, path: `${name}${EXTENSION}:${issue.path}` })));
+        warnings.push({
+          file,
+          kind: "invalid_document",
+          message: result.error.message,
+          ...(result.error.issues.length > 0 ? { issues: result.error.issues } : {}),
+        });
       } else if (result.error.kind !== "not_found") {
         return result;
       }
     }
-    if (issues.length > 0) {
-      const files = new Set(issues.map((issue) => issue.path.split(":")[0]));
-      return err(validationError(`${files.size} document file(s) in ${this.rootDir} are invalid.`, issues));
-    }
-    return ok(documents);
+    documents.sort((left, right) => compareStrings(left.id, right.id));
+    warnings.sort((left, right) => compareStrings(left.file, right.file) || compareStrings(left.kind, right.kind));
+    return ok({ documents, warnings });
   }
 
   async getById(id: DocumentId): Promise<Result<ContextDocument>> {
     return this.#read(id);
   }
 
-  async save(document: ContextDocument): Promise<Result<ContextDocument>> {
+  async save(document: ContextDocument, options?: SaveOptions): Promise<Result<ContextDocument>> {
     const target = this.#pathFor(document.id);
     if (!target.ok) {
       return target;
@@ -77,13 +92,28 @@ export class FileDocumentRepository implements DocumentRepository {
     if (!stored.ok) {
       return stored;
     }
-    try {
-      await mkdir(this.rootDir, { recursive: true });
-      await writeAtomically(target.value, text);
-    } catch (error) {
-      return err(ioError(`Could not write ${target.value}: ${describe(error)}`));
-    }
-    return stored;
+    return this.#withLock(document.id, async () => {
+      if (options?.expectedUpdatedAt !== undefined) {
+        const existing = await this.#read(document.id);
+        if (!existing.ok && existing.error.kind !== "not_found") {
+          return existing;
+        }
+        const current = existing.ok ? existing.value : undefined;
+        if (current?.updatedAt !== options.expectedUpdatedAt) {
+          const actual = current === undefined ? "does not exist" : `was last updated at ${current.updatedAt}`;
+          return err(
+            conflict(document.id, `Document "${document.id}" ${actual}; expected updatedAt ${options.expectedUpdatedAt}.`),
+          );
+        }
+      }
+      try {
+        await mkdir(this.rootDir, { recursive: true });
+        await writeAtomically(target.value, text);
+      } catch (error) {
+        return err(ioError(`Could not write ${target.value}: ${describe(error)}`));
+      }
+      return stored;
+    });
   }
 
   async delete(id: DocumentId): Promise<Result<DocumentId>> {
@@ -91,13 +121,34 @@ export class FileDocumentRepository implements DocumentRepository {
     if (!target.ok) {
       return target;
     }
+    return this.#withLock(id, async () => {
+      try {
+        await unlink(target.value);
+        return ok(id);
+      } catch (error) {
+        return errorCode(error) === "ENOENT"
+          ? err(notFound(id))
+          : err(ioError(`Could not delete ${target.value}: ${describe(error)}`));
+      }
+    });
+  }
+
+  async #withLock<T>(id: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.#locks.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.#locks.set(id, tail);
+    await previous;
     try {
-      await unlink(target.value);
-      return ok(id);
-    } catch (error) {
-      return errorCode(error) === "ENOENT"
-        ? err(notFound(id))
-        : err(ioError(`Could not delete ${target.value}: ${describe(error)}`));
+      return await task();
+    } finally {
+      release();
+      if (this.#locks.get(id) === tail) {
+        this.#locks.delete(id);
+      }
     }
   }
 
@@ -169,4 +220,8 @@ function errorCode(error: unknown): string | undefined {
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function compareStrings(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }

@@ -32,7 +32,7 @@ describe("FileDocumentRepository", () => {
   it("treats a missing directory as empty", async () => {
     const { repository } = setup();
 
-    expect(await repository.list()).toEqual({ ok: true, value: [] });
+    expect(await repository.list()).toEqual({ ok: true, value: { documents: [], warnings: [] } });
     expect((await repository.getById(documentId("absent"))).ok).toBe(false);
   });
 
@@ -94,22 +94,30 @@ describe("FileDocumentRepository", () => {
     expect(readdirSync(root)).toEqual([]);
   });
 
-  it("ignores files that are not managed documents", async () => {
+  it("ignores non-markdown, dotfile, and directory entries while warning on invalid markdown filenames", async () => {
     const { root, repository } = setup();
     await repository.save(makeDocument({ id: "real" }));
-    writeFileSync(path.join(root, "README.md"), "# Not a managed document");
+    writeFileSync(path.join(root, "Bad_Name.md"), "# Not a managed document");
     writeFileSync(path.join(root, "notes.txt"), "plain text");
+    writeFileSync(path.join(root, ".hidden.md"), "# Dotfile");
     writeFileSync(path.join(root, ".real.md.123.abc.tmp"), "leftover");
     mkdirSync(path.join(root, "folder.md"));
 
     const listed = await repository.list();
 
-    expect(listed.ok && listed.value.map((document) => document.id)).toEqual(["real"]);
+    expect(listed.ok).toBe(true);
+    if (listed.ok) {
+      expect(listed.value.documents.map((document) => document.id)).toEqual(["real"]);
+      expect(listed.value.warnings).toMatchObject([
+        { file: "Bad_Name.md", kind: "invalid_filename" },
+      ]);
+    }
   });
 
-  it("reports corrupted files deterministically instead of skipping them", async () => {
+  it("returns valid documents alongside deterministic warnings for corrupted and mismatched files", async () => {
     const { root, repository } = setup();
     await repository.save(makeDocument({ id: "good" }));
+    writeFileSync(path.join(root, "Bad_Name.md"), "# Wrong filename");
     writeFileSync(path.join(root, "broken.md"), "no frontmatter here");
     writeFileSync(path.join(root, "renamed.md"), serializeDocumentMarkdown(makeDocument({ id: "original-name" })));
 
@@ -117,10 +125,14 @@ describe("FileDocumentRepository", () => {
     const single = await repository.getById(documentId("broken"));
     const mismatched = await repository.getById(documentId("renamed"));
 
-    expect(listed).toMatchObject({ ok: false, error: { kind: "validation_error" } });
-    if (!listed.ok && listed.error.kind === "validation_error") {
-      expect(listed.error.message).toContain("2 document file(s)");
-      expect(listed.error.issues.map((issue) => issue.path)).toEqual(["broken.md:frontmatter", "renamed.md:id"]);
+    expect(listed.ok).toBe(true);
+    if (listed.ok) {
+      expect(listed.value.documents.map((document) => document.id)).toEqual(["good"]);
+      expect(listed.value.warnings).toMatchObject([
+        { file: "Bad_Name.md", kind: "invalid_filename" },
+        { file: "broken.md", kind: "invalid_document", issues: [{ path: "frontmatter" }] },
+        { file: "renamed.md", kind: "invalid_document", issues: [{ path: "id" }] },
+      ]);
     }
     expect(single).toMatchObject({ ok: false, error: { kind: "validation_error" } });
     expect(!single.ok && single.error.message).toContain("broken.md");

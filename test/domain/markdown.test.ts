@@ -5,6 +5,7 @@ import {
   renderMarkdownToSafeHtml,
   serializeDocumentMarkdown,
 } from "../../src/domain/markdown.js";
+import { BODY_MAX_LENGTH } from "../../src/domain/types.js";
 import { makeDocument } from "../support/documents.js";
 
 describe("document markdown format", () => {
@@ -86,6 +87,18 @@ describe("document markdown format", () => {
         expect(parsed.error.issues.map((issue) => issue.path)).toContain(path);
       }
     }
+  });
+
+  it("enforces BODY_MAX_LENGTH when parsing Markdown documents", () => {
+    const valid = serializeDocumentMarkdown(makeDocument({ body: "a".repeat(BODY_MAX_LENGTH) }));
+    const tooLarge = serializeDocumentMarkdown(makeDocument({ body: "a".repeat(BODY_MAX_LENGTH + 1) }));
+
+    expect(parseDocumentMarkdown(valid).ok).toBe(true);
+    const rejected = parseDocumentMarkdown(tooLarge);
+    expect(rejected).toMatchObject({
+      ok: false,
+      error: { kind: "validation_error", issues: [{ path: "body" }] },
+    });
   });
 });
 

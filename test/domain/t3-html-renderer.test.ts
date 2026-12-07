@@ -44,7 +44,12 @@ function scriptBodies(html: string): string[] {
 }
 
 describe("renderT3DocumentsHtml", () => {
-  const html = renderT3DocumentsHtml({ title: "Context <docs>", documents: [hostile, guide], selectedId: documentId("setup-guide") });
+  const html = renderT3DocumentsHtml({
+    title: "Context <docs>",
+    documents: [hostile, guide],
+    selectedId: documentId("setup-guide"),
+    warnings: [],
+  });
   const css = styleBlocks(html);
 
   it("is a self-contained page with no external resources", () => {
@@ -114,17 +119,42 @@ describe("renderT3DocumentsHtml", () => {
   });
 
   it("renders an empty state without a document list", () => {
-    const empty = renderT3DocumentsFragment({ title: "Empty", documents: [] });
+    const empty = renderT3DocumentsFragment({ title: "Empty", documents: [], warnings: [] });
 
     expect(empty).toContain("No documents to show.");
     expect(empty).toContain("<script type=\"application/json\" data-cm-data>[]</script>");
+  });
+
+  it("renders a compact escaped warning callout while keeping valid documents visible", () => {
+    const withWarnings = renderT3DocumentsHtml({
+      title: "With warnings",
+      documents: [guide],
+      warnings: [
+        { file: "Bad_<Name>.md", kind: "invalid_filename", message: "Invalid filename <script>alert(1)</script>" },
+        {
+          file: "broken.md",
+          kind: "invalid_document",
+          message: "Invalid document frontmatter.",
+          issues: [{ path: "frontmatter", message: "Missing closing ---." }],
+        },
+      ],
+    });
+    const outsideScripts = withWarnings.replace(/<script(?: [^>]*)?>[\s\S]*?<\/script>/g, "");
+
+    expect(outsideScripts).toContain("data-cm-warnings");
+    expect(outsideScripts).toContain("2 files were skipped");
+    expect(outsideScripts).toContain("Bad_&lt;Name&gt;.md");
+    expect(outsideScripts).toContain("broken.md");
+    expect(outsideScripts).toContain("frontmatter");
+    expect(outsideScripts).not.toContain("<script>alert(1)</script>");
+    expect(outsideScripts).toContain('<article class="cm-doc" data-cm-doc="setup-guide">');
   });
 });
 
 describe("resolveSelectedId", () => {
   it("falls back to the first document when the requested id is absent", () => {
-    expect(resolveSelectedId({ title: "t", documents: [hostile, guide], selectedId: documentId("missing") })).toBe("hostile");
-    expect(resolveSelectedId({ title: "t", documents: [] })).toBeUndefined();
+    expect(resolveSelectedId({ title: "t", documents: [hostile, guide], selectedId: documentId("missing"), warnings: [] })).toBe("hostile");
+    expect(resolveSelectedId({ title: "t", documents: [], warnings: [] })).toBeUndefined();
   });
 });
 

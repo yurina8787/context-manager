@@ -6,6 +6,7 @@ import {
   type Tag,
   type TocEntry,
   type ValidationIssue,
+  BODY_MAX_LENGTH,
   SUMMARY_MAX_LENGTH,
   TAGS_MAX_COUNT,
   TITLE_MAX_LENGTH,
@@ -189,6 +190,9 @@ function buildDocument(fields: ReadonlyMap<string, FrontmatterValue>, body: stri
     }
   }
   const tags = readTags(fields.get("tags"), issues);
+  if (body.length > BODY_MAX_LENGTH) {
+    issues.push({ path: "body", message: `Must be at most ${BODY_MAX_LENGTH} characters.` });
+  }
 
   if (
     issues.length > 0 ||
@@ -196,7 +200,11 @@ function buildDocument(fields: ReadonlyMap<string, FrontmatterValue>, body: stri
     !isDocumentCategory(category) ||
     !isDocumentStatus(status)
   ) {
-    return err(invalidFrontmatter(issues));
+    const message =
+      issues.length > 0 && issues.every((issue) => issue.path === "body")
+        ? "Invalid document body."
+        : "Invalid document frontmatter.";
+    return err(validationError(message, issues));
   }
   return ok({ id, title, summary, category, status, tags, body, createdAt, updatedAt });
 }

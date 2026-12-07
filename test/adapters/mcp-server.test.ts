@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -137,12 +137,38 @@ describe("MCP server", () => {
     const view = await call(client, "context_render_t3_view", { selectedId: "beta", title: "Project context" });
 
     expect(view.isError).toBe(false);
-    expect(Object.keys(view.json).sort()).toEqual(["documentCount", "html", "selectedId", "title"]);
-    expect(view.json).toMatchObject({ title: "Project context", documentCount: 2, selectedId: "beta" });
+    expect(Object.keys(view.json).sort()).toEqual(["documentCount", "html", "selectedId", "title", "warnings"]);
+    expect(view.json).toMatchObject({ title: "Project context", documentCount: 2, selectedId: "beta", warnings: [] });
     const html = view.json.html as string;
     expect(html.startsWith("<!doctype html>")).toBe(true);
     expect(html).toContain("Beta &lt;script&gt;");
     expect(html).toContain('<h1 id="alpha--a">A</h1>');
     expect(html).not.toMatch(/\dd?vh\b|height:\s*100%/);
+  });
+
+  it("surfaces warnings in list and render tools while still returning valid documents", async () => {
+    const { client, docsDir } = await connect();
+    await call(client, "context_upsert_document", { id: "valid-doc", title: "Valid doc" });
+    writeFileSync(path.join(docsDir, "Bad_Name.md"), "# Bad name");
+    writeFileSync(path.join(docsDir, "broken.md"), "missing frontmatter");
+
+    const listed = await call(client, "context_list_documents", {});
+    expect(listed.isError).toBe(false);
+    expect(listed.json.total).toBe(1);
+    expect(listed.json.items.map((item: { id: string }) => item.id)).toEqual(["valid-doc"]);
+    expect(listed.json.warnings).toMatchObject([
+      { file: "Bad_Name.md", kind: "invalid_filename" },
+      { file: "broken.md", kind: "invalid_document", issues: [{ path: "frontmatter" }] },
+    ]);
+
+    const view = await call(client, "context_render_t3_view", {});
+    expect(view.isError).toBe(false);
+    expect(view.json.documentCount).toBe(1);
+    expect(view.json.warnings).toMatchObject([
+      { file: "Bad_Name.md", kind: "invalid_filename" },
+      { file: "broken.md", kind: "invalid_document" },
+    ]);
+    expect(view.json.html).toContain("data-cm-warnings");
+    expect(view.json.html).toContain("Valid doc");
   });
 });

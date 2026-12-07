@@ -29,7 +29,7 @@ describe.each(adapters)("DocumentRepository contract (%s)", (_name, createReposi
     const repository = createRepository();
     const document = makeDocument({ id: "alpha", tags: ["one", "two"], body: "## Body\n\ntext" });
 
-    expect(await repository.list()).toEqual({ ok: true, value: [] });
+    expect(await repository.list()).toEqual({ ok: true, value: { documents: [], warnings: [] } });
     expect(await repository.save(document)).toEqual({ ok: true, value: document });
     expect(await repository.getById(document.id)).toEqual({ ok: true, value: document });
   });
@@ -43,8 +43,9 @@ describe.each(adapters)("DocumentRepository contract (%s)", (_name, createReposi
 
     const listed = value(await repository.list());
 
-    expect(listed.map((document) => document.id)).toEqual(["alpha", "bravo", "charlie"]);
-    expect(listed[1]?.title).toBe("New");
+    expect(listed.documents.map((document) => document.id)).toEqual(["alpha", "bravo", "charlie"]);
+    expect(listed.documents[1]?.title).toBe("New");
+    expect(listed.warnings).toEqual([]);
   });
 
   it("deletes once and then reports not_found", async () => {
@@ -65,7 +66,17 @@ describe.each(adapters)("DocumentRepository contract (%s)", (_name, createReposi
       expect(errorKind(await repository.delete(id))).toBe("validation_error");
       expect(errorKind(await repository.save({ ...makeDocument(), id }))).toBe("validation_error");
     }
-    expect(await repository.list()).toEqual({ ok: true, value: [] });
+    expect(await repository.list()).toEqual({ ok: true, value: { documents: [], warnings: [] } });
+  });
+
+  it("rejects invalid document invariants on save", async () => {
+    const repository = createRepository();
+    const invalidTitle = await repository.save(makeDocument({ id: "bad-title", title: "   " }));
+    const invalidTimestamp = await repository.save(makeDocument({ id: "bad-time", createdAt: "not-a-timestamp" }));
+
+    expect(errorKind(invalidTitle)).toBe("validation_error");
+    expect(errorKind(invalidTimestamp)).toBe("validation_error");
+    expect(await repository.list()).toEqual({ ok: true, value: { documents: [], warnings: [] } });
   });
 });
 
@@ -158,6 +169,27 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
     expect(value(fresh).change).toBe("updated");
     expect(errorKind(missing)).toBe("conflict");
     expect(errorKind(await service.getDocument("nope"))).toBe("not_found");
+  });
+
+  it("eliminates TOCTOU races when concurrent upserts share expectedUpdatedAt", async () => {
+    const service = setup();
+    const created = value(await service.upsertDocument({ id: "raced", title: "Initial" }));
+    const expectedUpdatedAt = created.document.updatedAt;
+
+    const results = await Promise.all([
+      service.upsertDocument({ id: "raced", title: "Writer A", expectedUpdatedAt }),
+      service.upsertDocument({ id: "raced", title: "Writer B", expectedUpdatedAt }),
+    ]);
+
+    const succeeded = results.filter((result) => result.ok);
+    const failed = results.filter((result) => !result.ok);
+    expect(succeeded).toHaveLength(1);
+    expect(failed).toHaveLength(1);
+    expect(succeeded[0]?.ok && succeeded[0].value.change).toBe("updated");
+    expect(!failed[0]?.ok && failed[0]?.error.kind).toBe("conflict");
+
+    const stored = value(await service.getDocument("raced"));
+    expect(stored.title).toBe(succeeded[0]?.ok ? succeeded[0].value.document.title : "");
   });
 
   it("lists with search, filters, limit and corpus-wide facets", async () => {

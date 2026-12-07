@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { ContextService, type UpsertOutcome } from "../../app/context-service.js";
 import { serializeDocumentMarkdown } from "../../domain/markdown.js";
 import type { Clock } from "../../domain/ports.js";
-import type { DomainError, Result } from "../../domain/types.js";
+import type { DocumentWarning, DomainError, Result } from "../../domain/types.js";
 import { FileDocumentRepository } from "../fs/file-document-repository.js";
 import { createViewerServer } from "../http/viewer-server.js";
 import { serveMcpOverStdio } from "../mcp/server.js";
@@ -113,6 +113,7 @@ async function init(service: ContextService, docsDir: string): Promise<number> {
   if (!listing.ok) {
     return failure(listing.error);
   }
+  writeWarnings(listing.value.warnings);
   if (listing.value.total > 0) {
     process.stdout.write(`${docsDir} already holds ${listing.value.total} document(s).\n`);
     return 0;
@@ -149,11 +150,12 @@ async function list(service: ContextService, values: Values): Promise<number> {
   if (values.json === true || !result.ok) {
     return report(result, (listing) => `${JSON.stringify(listing, null, 2)}\n`);
   }
-  const { items, total } = result.value;
+  const { items, total, warnings } = result.value;
   const width = Math.max(2, ...items.map((item) => item.id.length));
   const lines = items.map((item) => `${item.id.padEnd(width)}  ${`${item.category}/${item.status}`.padEnd(21)}  ${item.title}`);
   const footer = items.length < total ? `${items.length} of ${total} documents\n` : "";
   process.stdout.write(items.length === 0 ? "No documents.\n" : `${lines.join("\n")}\n${footer}`);
+  writeWarnings(warnings);
   return 0;
 }
 
@@ -197,6 +199,9 @@ async function renderHtml(service: ContextService, values: Values): Promise<numb
   }
   if (values.out === undefined) {
     process.stdout.write(values.json === true ? `${JSON.stringify(result.value, null, 2)}\n` : result.value.html);
+    if (values.json !== true) {
+      writeWarnings(result.value.warnings);
+    }
     return 0;
   }
   const out = path.resolve(values.out);
@@ -208,6 +213,9 @@ async function renderHtml(service: ContextService, values: Values): Promise<numb
       ? `${JSON.stringify({ ...summary, path: out }, null, 2)}\n`
       : `Wrote ${out} (${result.value.documentCount} documents)\n`,
   );
+  if (values.json !== true) {
+    writeWarnings(result.value.warnings);
+  }
   return 0;
 }
 
@@ -282,6 +290,16 @@ function report<T>(result: Result<T>, format: (value: T) => string): number {
   }
   process.stdout.write(format(result.value));
   return 0;
+}
+
+function writeWarnings(warnings: readonly DocumentWarning[]): void {
+  for (const warning of warnings) {
+    const issues =
+      warning.issues !== undefined && warning.issues.length > 0
+        ? warning.issues.map((issue) => `  - ${issue.path}: ${issue.message}\n`).join("")
+        : "";
+    process.stderr.write(`warning[${warning.kind}] ${warning.file}: ${warning.message}\n${issues}`);
+  }
 }
 
 function failure(error: DomainError): number {

@@ -31,7 +31,7 @@ export function createMcpServer(service: ContextService): McpServer {
     {
       title: "List context documents",
       description:
-        "Search and filter context documents. Returns ranked summaries (without bodies), the total match count, and category/status/tag counts.",
+        "Search and filter context documents. Returns ranked summaries (without bodies), the total match count, category/status/tag counts, and any warnings for skipped files.",
       inputSchema: DocumentQueryInputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -79,7 +79,7 @@ export function createMcpServer(service: ContextService): McpServer {
       title: "Render documents for T3 Code",
       description:
         "Render matching documents as one self-contained interactive HTML page (search, filters, document switcher, TOC). " +
-        "Returns JSON { title, documentCount, selectedId, html }; pass `html` to T3 html_preview, then html_render with `title`.",
+        "Returns JSON { title, documentCount, selectedId, html, warnings }; pass `html` to T3 html_preview, then html_render with `title`.",
       inputSchema: RenderViewInputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },

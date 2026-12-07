@@ -193,18 +193,31 @@ describe("viewer server", () => {
     expect(await active.next("change")).toMatch(/data: \{"version":\d+\}/);
   });
 
-  it("shows corrupted files as an alert instead of failing silently", async () => {
+  it("returns HTTP 200 with warnings in [data-viewer-alert] while still rendering valid documents", async () => {
     const { url, docsDir } = await start();
+    writeFileSync(path.join(docsDir, "Bad_Name.md"), "# Invalid filename");
     writeFileSync(path.join(docsDir, "broken.md"), "not a document");
 
     const page = await fetch(url);
     const html = await page.text();
     const api = await fetch(new URL("/api/documents", url));
+    const listing = (await api.json()) as {
+      items: Array<{ id: string }>;
+      warnings: Array<{ file: string; kind: string; issues?: Array<{ path: string }> }>;
+    };
 
-    expect(page.status).toBe(400);
-    expect(html).toContain('role="alert"');
-    expect(html).toContain("broken.md:frontmatter");
-    expect(html).toContain("data-cm-root");
-    expect(api.status).toBe(400);
+    expect(page.status).toBe(200);
+    const alertMatch = /<div data-viewer-alert>([\s\S]*?)<\/div>\s*<style>/.exec(html);
+    expect(alertMatch?.[1]).toContain('role="alert"');
+    expect(alertMatch?.[1]).toContain("Bad_Name.md");
+    expect(alertMatch?.[1]).toContain("broken.md");
+    expect(alertMatch?.[1]).toContain("frontmatter");
+    expect(html).toContain('<article class="cm-doc" data-cm-doc="architecture-overview">');
+    expect(api.status).toBe(200);
+    expect(listing.items.map((item) => item.id)).toEqual(["architecture-overview"]);
+    expect(listing.warnings).toMatchObject([
+      { file: "Bad_Name.md", kind: "invalid_filename" },
+      { file: "broken.md", kind: "invalid_document", issues: [{ path: "frontmatter" }] },
+    ]);
   });
 });

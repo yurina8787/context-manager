@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -116,6 +116,32 @@ describe("CLI adapter", () => {
     const invalid = await runCli(["get", "../escape", "--dir", docsDir]);
     expect(invalid.code).toBe(1);
     expect(invalid.stderr).toContain("error[validation_error]");
+  });
+
+  it("surfaces warnings in CLI list (stderr for text, warnings array for --json) while still listing valid docs", async () => {
+    const docsDir = makeTempDir("cm-cli-");
+    const created = await runCli(["upsert", "--dir", docsDir, "--id", "good-doc", "--title", "Good doc"]);
+    expect(created.code).toBe(0);
+    writeFileSync(path.join(docsDir, "Bad_Name.md"), "# Bad name");
+    writeFileSync(path.join(docsDir, "broken.md"), "missing frontmatter");
+
+    const textList = await runCli(["list", "--dir", docsDir]);
+    expect(textList.code).toBe(0);
+    expect(textList.stdout).toContain("good-doc");
+    expect(textList.stderr).toContain("warning[invalid_filename] Bad_Name.md");
+    expect(textList.stderr).toContain("warning[invalid_document] broken.md");
+
+    const jsonList = await runCli(["list", "--dir", docsDir, "--json"]);
+    expect(jsonList.code).toBe(0);
+    expect(jsonList.stderr).toBe("");
+    expect(JSON.parse(jsonList.stdout)).toMatchObject({
+      total: 1,
+      items: [{ id: "good-doc", title: "Good doc" }],
+      warnings: [
+        { file: "Bad_Name.md", kind: "invalid_filename" },
+        { file: "broken.md", kind: "invalid_document", issues: [{ path: "frontmatter" }] },
+      ],
+    });
   });
 
   it("starts the local viewer on an ephemeral port and shuts down cleanly on SIGTERM", async () => {

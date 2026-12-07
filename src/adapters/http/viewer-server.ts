@@ -74,8 +74,13 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
   const routes = async (request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> => {
     if (url.pathname === "/") {
       const view = await service.buildT3View({ limit: LIMIT_MAX, title });
-      const fragment = renderT3DocumentsFragment(view.ok ? view.value : { title, documents: [] });
-      const page = renderViewerPage({ title, docsDir, fragment, ...(view.ok ? {} : { error: view.error }) });
+      const fragment = renderT3DocumentsFragment(view.ok ? view.value : { title, documents: [], warnings: [] });
+      const page = renderViewerPage({
+        title,
+        docsDir,
+        fragment,
+        ...(view.ok ? { warnings: view.value.warnings } : { error: view.error }),
+      });
       send(response, view.ok ? 200 : STATUS_BY_KIND[view.error.kind], "text/html; charset=utf-8", page, {
         "content-security-policy": PAGE_CSP,
       });

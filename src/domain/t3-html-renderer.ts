@@ -4,6 +4,7 @@ import { countFacets } from "./search.js";
 import {
   type ContextDocument,
   type DocumentId,
+  type DocumentWarning,
   type TocEntry,
   DOCUMENT_CATEGORIES,
   DOCUMENT_STATUSES,
@@ -16,6 +17,7 @@ export interface T3DocumentsView {
   readonly title: string;
   readonly documents: readonly ContextDocument[];
   readonly selectedId?: DocumentId;
+  readonly warnings: readonly DocumentWarning[];
 }
 
 /** A complete, self-contained page for T3 Code `html_render` / `html_preview`. */
@@ -40,9 +42,11 @@ export function renderT3DocumentsHtml(view: T3DocumentsView): string {
 /** The same view without the document shell, for embedding into a host page that defines the T3 theme variables. */
 export function renderT3DocumentsFragment(view: T3DocumentsView): string {
   const selectedId = resolveSelectedId(view);
-  return [`<style>${T3_DOCUMENTS_CSS}</style>`, renderRoot(view.documents, selectedId), `<script>${CONTROLLER_SCRIPT}</script>`].join(
-    "\n",
-  );
+  return [
+    `<style>${T3_DOCUMENTS_CSS}</style>`,
+    renderRoot(view.documents, selectedId, view.warnings),
+    `<script>${CONTROLLER_SCRIPT}</script>`,
+  ].join("\n");
 }
 
 export function resolveSelectedId(view: T3DocumentsView): DocumentId | undefined {
@@ -50,10 +54,23 @@ export function resolveSelectedId(view: T3DocumentsView): DocumentId | undefined
   return (requested ?? view.documents[0])?.id;
 }
 
-function renderRoot(documents: readonly ContextDocument[], selectedId: DocumentId | undefined): string {
+function renderRoot(
+  documents: readonly ContextDocument[],
+  selectedId: DocumentId | undefined,
+  warnings: readonly DocumentWarning[],
+): string {
   const selectedAttribute = selectedId === undefined ? "" : ` data-cm-selected="${escapeHtml(selectedId)}"`;
+  const warningCallout = renderWarnings(warnings);
   if (documents.length === 0) {
-    return `<div class="cm" data-cm-root>\n<p class="cm-empty">No documents to show.</p>\n<script type="application/json" data-cm-data>[]</script>\n</div>`;
+    return [
+      '<div class="cm" data-cm-root>',
+      warningCallout,
+      '<p class="cm-empty">No documents to show.</p>',
+      '<script type="application/json" data-cm-data>[]</script>',
+      "</div>",
+    ]
+      .filter((part) => part !== "")
+      .join("\n");
   }
   const facets = countFacets(documents);
   const categoryOptions = DOCUMENT_CATEGORIES.filter((category) => facets.categories[category] > 0).map(
@@ -73,6 +90,7 @@ function renderRoot(documents: readonly ContextDocument[], selectedId: DocumentI
 
   return [
     `<div class="cm" data-cm-root${selectedAttribute}>`,
+    warningCallout,
     '<div class="cm-controls">',
     '<input class="cm-input cm-search" type="search" placeholder="Search documents" aria-label="Search documents" autocomplete="off" data-cm-search>',
     `<select class="cm-input" aria-label="Filter by category" data-cm-filter="category"><option value="">All categories</option>${categoryOptions.join("")}</select>`,
@@ -92,7 +110,24 @@ function renderRoot(documents: readonly ContextDocument[], selectedId: DocumentI
     "</div>",
     `<script type="application/json" data-cm-data>${serializeJsonForScript(data)}</script>`,
     "</div>",
-  ].join("\n");
+  ]
+    .filter((part) => part !== "")
+    .join("\n");
+}
+
+function renderWarnings(warnings: readonly DocumentWarning[]): string {
+  if (warnings.length === 0) {
+    return "";
+  }
+  const noun = warnings.length === 1 ? "file was" : "files were";
+  const items = warnings.map((warning) => {
+    const details =
+      warning.issues !== undefined && warning.issues.length > 0
+        ? ` (${warning.issues.map((issue) => `<code>${escapeHtml(issue.path)}</code>: ${escapeHtml(issue.message)}`).join("; ")})`
+        : "";
+    return `<li><code>${escapeHtml(warning.file)}</code> — ${escapeHtml(warning.message)}${details}</li>`;
+  });
+  return `<aside class="cm-warnings" role="note" aria-label="Skipped files" data-cm-warnings><p class="cm-warnings-title">${warnings.length} ${noun} skipped</p><ul>${items.join("")}</ul></aside>`;
 }
 
 function renderListItem(document: ContextDocument, selected: boolean): string {
@@ -162,6 +197,11 @@ const T3_DOCUMENTS_CSS = `
 .cm *, .cm *::before, .cm *::after { box-sizing: border-box; }
 .cm [hidden] { display: none !important; }
 .cm-controls { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 8px; }
+.cm-warnings { margin: 0 0 12px; padding: 10px 12px; background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--muted-foreground); border-radius: var(--radius); font-size: 13px; }
+.cm-warnings-title { margin: 0 0 4px; font-weight: 600; }
+.cm-warnings ul { margin: 0; padding-left: 1.2em; }
+.cm-warnings li { margin: 2px 0; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.cm-warnings code { font-family: var(--font-mono); font-size: 12px; color: var(--foreground); }
 .cm-input { font: inherit; color: var(--foreground); background: transparent; border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 10px; min-width: 0; }
 .cm-input option { background: var(--card); color: var(--foreground); }
 .cm-search { flex: 1 1 12rem; }
