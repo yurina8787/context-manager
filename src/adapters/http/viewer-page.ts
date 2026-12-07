@@ -246,8 +246,9 @@ function renderCenterPane(
 ): string {
   const { atlas } = snapshot;
   const byName = new Map(atlas.entities.map((entity) => [entity.name, entity]));
+  const pairOffsets = computeCanvasEdgePairOffsets(atlas.edges);
   const edgesSvg = atlas.edges
-    .map((edge) => renderCanvasEdgeSvg(edge, byName))
+    .map((edge, idx) => renderCanvasEdgeSvg(edge, byName, pairOffsets[idx] ?? 0))
     .filter((part) => part !== "")
     .join("\n");
   const nodesHtml = atlas.entities
@@ -293,7 +294,26 @@ function renderCenterPane(
   ].join("\n");
 }
 
-function renderCanvasEdgeSvg(edge: AtlasEdge, byName: ReadonlyMap<string, PositionedEntity>): string {
+function computeCanvasEdgePairOffsets(edges: readonly AtlasEdge[]): number[] {
+  const groups = new Map<string, number[]>();
+  edges.forEach((edge, idx) => {
+    const key = edge.from < edge.to ? `${edge.from}\0${edge.to}` : `${edge.to}\0${edge.from}`;
+    const list = groups.get(key) ?? [];
+    list.push(idx);
+    groups.set(key, list);
+  });
+  const offsets = new Array<number>(edges.length).fill(0);
+  for (const indices of groups.values()) {
+    if (indices.length <= 1) continue;
+    const center = (indices.length - 1) / 2;
+    indices.forEach((edgeIdx, pos) => {
+      offsets[edgeIdx] = Math.round((pos - center) * 36);
+    });
+  }
+  return offsets;
+}
+
+function renderCanvasEdgeSvg(edge: AtlasEdge, byName: ReadonlyMap<string, PositionedEntity>, offset: number): string {
   const from = byName.get(edge.from);
   const to = byName.get(edge.to);
   if (from === undefined || to === undefined) {
@@ -301,19 +321,21 @@ function renderCanvasEdgeSvg(edge: AtlasEdge, byName: ReadonlyMap<string, Positi
   }
   const rightFlow = from.x + from.width / 2 <= to.x + to.width / 2;
   const x1 = rightFlow ? from.x + from.width : from.x;
-  const y1 = from.y + Math.round(from.height / 2);
+  const y1 = from.y + Math.round(from.height / 2) + Math.round(offset * 0.35);
   const x2 = rightFlow ? to.x : to.x + to.width;
-  const y2 = to.y + Math.round(to.height / 2);
+  const y2 = to.y + Math.round(to.height / 2) + Math.round(offset * 0.35);
   const dx = Math.max(44, Math.abs(x2 - x1) * 0.45);
   const c1x = rightFlow ? x1 + dx : x1 - dx;
   const c2x = rightFlow ? x2 - dx : x2 + dx;
+  const c1y = y1 + offset;
+  const c2y = y2 + offset;
   const midX = Math.round((x1 + x2) / 2);
-  const midY = Math.round((y1 + y2) / 2) - 8;
+  const midY = Math.round((y1 + y2) / 2 + offset * 0.75) - 8;
   const label = edge.cardinality !== undefined ? `${edge.label} (${edge.cardinality})` : edge.label;
 
   return [
     `<g class="atlas-edge${edge.broken ? " is-broken" : ""}" data-atlas-edge="${escapeHtml(edge.id)}" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}">`,
-    `<path d="M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}" fill="none" />`,
+    `<path d="M ${x1} ${y1} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x2} ${y2}" fill="none" />`,
     `<circle cx="${x2}" cy="${y2}" r="4" />`,
     `<text x="${midX}" y="${midY}" text-anchor="middle">${escapeHtml(label)}</text>`,
     "</g>",
@@ -781,8 +803,9 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .atlas-group { margin: 0 0 12px; }
 .atlas-group-head { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
 .atlas-group-count { font-family: var(--font-mono); font-size: 11px; opacity: 0.8; }
-.atlas-group ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
-.atlas-index-item { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; font: inherit; font-size: 13px; color: var(--fg); background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 6px 8px; cursor: pointer; }
+.atlas-group ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.atlas-group li { min-width: 0; }
+.atlas-index-item { width: 100%; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; font: inherit; font-size: 13px; color: var(--fg); background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 6px 8px; cursor: pointer; }
 .atlas-index-item:hover { background: var(--card); }
 .atlas-index-item[aria-current="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--fg); font-weight: 600; }
 .atlas-index-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -808,7 +831,10 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .atlas-er-edges { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
 .atlas-edge path { stroke: var(--border-strong); stroke-width: 1.75; opacity: 0.85; transition: stroke 120ms ease, opacity 120ms ease, stroke-width 120ms ease; }
 .atlas-edge circle { fill: var(--border-strong); transition: fill 120ms ease, opacity 120ms ease; }
-.atlas-edge text { font-family: var(--font-mono); font-size: 11px; fill: var(--muted); transition: fill 120ms ease, opacity 120ms ease; }
+.atlas-edge text { font-family: var(--font-mono); font-size: 11px; fill: var(--muted); paint-order: stroke; stroke: var(--canvas-bg); stroke-width: 4px; stroke-linejoin: round; transition: fill 120ms ease, opacity 120ms ease; }
+.atlas-md details.cm-er-def { margin: 0 0 12px; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--card); }
+.atlas-md details.cm-er-def summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+.atlas-md details.cm-er-def[open] summary { margin-bottom: 8px; }
 .atlas-edge.is-broken path { stroke: var(--rose); stroke-dasharray: 5 4; }
 .atlas-edge.is-broken circle { fill: var(--rose); }
 .atlas-edge.is-highlighted path { stroke: var(--accent); stroke-width: 2.6; opacity: 1; }
@@ -1146,27 +1172,45 @@ const ATLAS_SCRIPT = `
 
   const buildEdgesSvg = () => {
     const byName = new Map(snapshot.atlas.entities.map((e) => [e.name, e]));
-    return snapshot.atlas.edges.map((edge) => {
+    const groups = new Map();
+    snapshot.atlas.edges.forEach((edge, idx) => {
+      const key = edge.from < edge.to ? edge.from + "\0" + edge.to : edge.to + "\0" + edge.from;
+      const list = groups.get(key) || [];
+      list.push(idx);
+      groups.set(key, list);
+    });
+    const offsets = new Array(snapshot.atlas.edges.length).fill(0);
+    groups.forEach((indices) => {
+      if (indices.length <= 1) return;
+      const center = (indices.length - 1) / 2;
+      indices.forEach((edgeIdx, pos) => {
+        offsets[edgeIdx] = Math.round((pos - center) * 36);
+      });
+    });
+    return snapshot.atlas.edges.map((edge, idx) => {
       const from = byName.get(edge.from);
       const to = byName.get(edge.to);
       if (!from || !to) return "";
+      const offset = offsets[idx] || 0;
       const fp = getPosition(from);
       const tp = getPosition(to);
       const rightFlow = fp.x + from.width / 2 <= tp.x + to.width / 2;
       const x1 = rightFlow ? fp.x + from.width : fp.x;
-      const y1 = fp.y + Math.round(from.height / 2);
+      const y1 = fp.y + Math.round(from.height / 2) + Math.round(offset * 0.35);
       const x2 = rightFlow ? tp.x : tp.x + to.width;
-      const y2 = tp.y + Math.round(to.height / 2);
+      const y2 = tp.y + Math.round(to.height / 2) + Math.round(offset * 0.35);
       const dx = Math.max(44, Math.abs(x2 - x1) * 0.45);
       const c1x = rightFlow ? x1 + dx : x1 - dx;
       const c2x = rightFlow ? x2 - dx : x2 + dx;
+      const c1y = y1 + offset;
+      const c2y = y2 + offset;
       const midX = Math.round((x1 + x2) / 2);
-      const midY = Math.round((y1 + y2) / 2) - 8;
+      const midY = Math.round((y1 + y2) / 2 + offset * 0.75) - 8;
       const label = edge.cardinality ? edge.label + " (" + edge.cardinality + ")" : edge.label;
       return (
         '<g class="atlas-edge' + (edge.broken ? " is-broken" : "") + '" data-atlas-edge="' + esc(edge.id) +
         '" data-from="' + esc(edge.from) + '" data-to="' + esc(edge.to) + '">' +
-        '<path d="M ' + x1 + " " + y1 + " C " + c1x + " " + y1 + ", " + c2x + " " + y2 + ", " + x2 + " " + y2 + '" fill="none" />' +
+        '<path d="M ' + x1 + " " + y1 + " C " + c1x + " " + c1y + ", " + c2x + " " + c2y + ", " + x2 + " " + y2 + '" fill="none" />' +
         '<circle cx="' + x2 + '" cy="' + y2 + '" r="4" />' +
         '<text x="' + midX + '" y="' + midY + '" text-anchor="middle">' + esc(label) + "</text></g>"
       );
@@ -1894,6 +1938,14 @@ const ATLAS_SCRIPT = `
   applyModeUi();
   applyAll();
   stampUpdated();
+  if (state.selectedEntity) {
+    const initialNode = Array.from(document.querySelectorAll("[data-atlas-entity]")).find(
+      (el) => el.getAttribute("data-atlas-entity") === state.selectedEntity,
+    );
+    if (initialNode && typeof initialNode.scrollIntoView === "function") {
+      initialNode.scrollIntoView({ block: "center", inline: "center" });
+    }
+  }
 
   // SSE live refresh
   if (typeof EventSource === "undefined") {

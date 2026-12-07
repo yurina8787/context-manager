@@ -947,7 +947,11 @@ function renderBlock(block: Block, state: RenderState, tight: boolean): string {
     }
     case "code": {
       const language = block.language === "" ? "" : ` class="language-${escapeHtml(block.language)}"`;
-      return `<pre><code${language}>${escapeHtml(block.code)}</code></pre>`;
+      const pre = `<pre><code${language}>${escapeHtml(block.code)}</code></pre>`;
+      if (block.language.toLowerCase() === "er") {
+        return `<details class="cm-er-def"><summary>ER 定義 (JSON)</summary>${pre}</details>`;
+      }
+      return pre;
     }
     case "blockquote":
       return renderBlockquote(block.blocks, state);

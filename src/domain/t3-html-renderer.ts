@@ -170,8 +170,9 @@ function renderErSection(atlas: ContextAtlas): string {
     return "";
   }
   const byName = new Map(atlas.entities.map((entity) => [entity.name, entity]));
+  const pairOffsets = computeEdgePairOffsets(atlas.edges);
   const edgesSvg = atlas.edges
-    .map((edge) => renderErEdgeSvg(edge, byName))
+    .map((edge, idx) => renderErEdgeSvg(edge, byName, pairOffsets[idx] ?? 0))
     .filter((part) => part !== "")
     .join("\n");
   const nodesSvg = atlas.entities.map((entity) => renderErNodeSvg(entity)).join("\n");
@@ -192,7 +193,26 @@ function renderErSection(atlas: ContextAtlas): string {
   ].join("\n");
 }
 
-function renderErEdgeSvg(edge: AtlasEdge, byName: ReadonlyMap<string, PositionedEntity>): string {
+function computeEdgePairOffsets(edges: readonly AtlasEdge[]): number[] {
+  const groups = new Map<string, number[]>();
+  edges.forEach((edge, idx) => {
+    const key = edge.from < edge.to ? `${edge.from}\0${edge.to}` : `${edge.to}\0${edge.from}`;
+    const list = groups.get(key) ?? [];
+    list.push(idx);
+    groups.set(key, list);
+  });
+  const offsets = new Array<number>(edges.length).fill(0);
+  for (const indices of groups.values()) {
+    if (indices.length <= 1) continue;
+    const center = (indices.length - 1) / 2;
+    indices.forEach((edgeIdx, pos) => {
+      offsets[edgeIdx] = Math.round((pos - center) * 32);
+    });
+  }
+  return offsets;
+}
+
+function renderErEdgeSvg(edge: AtlasEdge, byName: ReadonlyMap<string, PositionedEntity>, offset: number): string {
   const from = byName.get(edge.from);
   const to = byName.get(edge.to);
   if (from === undefined || to === undefined) {
@@ -200,19 +220,21 @@ function renderErEdgeSvg(edge: AtlasEdge, byName: ReadonlyMap<string, Positioned
   }
   const rightToLeft = from.x + from.width <= to.x;
   const x1 = rightToLeft ? from.x + from.width : from.x;
-  const y1 = from.y + Math.round(from.height / 2);
+  const y1 = from.y + Math.round(from.height / 2) + Math.round(offset * 0.35);
   const x2 = rightToLeft ? to.x : to.x + to.width;
-  const y2 = to.y + Math.round(to.height / 2);
+  const y2 = to.y + Math.round(to.height / 2) + Math.round(offset * 0.35);
   const dx = Math.max(40, Math.abs(x2 - x1) * 0.45);
   const c1x = rightToLeft ? x1 + dx : x1 - dx;
   const c2x = rightToLeft ? x2 - dx : x2 + dx;
+  const c1y = y1 + offset;
+  const c2y = y2 + offset;
   const midX = Math.round((x1 + x2) / 2);
-  const midY = Math.round((y1 + y2) / 2) - 6;
+  const midY = Math.round((y1 + y2) / 2 + offset * 0.75) - 6;
   const labelText = edge.cardinality !== undefined ? `${edge.label} (${edge.cardinality})` : edge.label;
 
   return [
     `<g class="cm-er-edge" data-cm-er-edge data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}">`,
-    `<path d="M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}" fill="none" />`,
+    `<path d="M ${x1} ${y1} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x2} ${y2}" fill="none" />`,
     `<circle cx="${x2}" cy="${y2}" r="3.5" />`,
     `<text x="${midX}" y="${midY}" text-anchor="middle">${escapeHtml(truncate(labelText, 28))}</text>`,
     "</g>",
@@ -421,10 +443,13 @@ const T3_DOCUMENTS_CSS = `
 .cm-er-title { font-weight: 600; font-size: 13px; }
 .cm-er-hint { font-size: 12px; color: var(--muted-foreground); }
 .cm-er-canvas { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--code-background); padding: 6px; }
-.cm-er-svg { display: block; width: 100%; min-width: 480px; height: auto; }
+.cm-er-svg { display: block; width: 100%; min-width: 680px; height: auto; }
 .cm-er-edge path { stroke: var(--muted-foreground); stroke-width: 1.5; opacity: 0.65; transition: opacity 120ms ease, stroke-width 120ms ease; }
 .cm-er-edge circle { fill: var(--muted-foreground); opacity: 0.7; }
-.cm-er-edge text { font-family: var(--font-mono); font-size: 10.5px; fill: var(--muted-foreground); }
+.cm-er-edge text { font-family: var(--font-mono); font-size: 10.5px; fill: var(--muted-foreground); paint-order: stroke; stroke: var(--code-background); stroke-width: 4px; stroke-linejoin: round; }
+.cm-body details.cm-er-def { margin: 0 0 0.8em; border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 10px; background: var(--secondary); }
+.cm-body details.cm-er-def summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
+.cm-body details.cm-er-def[open] summary { margin-bottom: 8px; }
 .cm-er-edge.is-highlighted path { stroke: var(--foreground); stroke-width: 2.25; opacity: 1; }
 .cm-er-edge.is-highlighted circle { fill: var(--foreground); opacity: 1; }
 .cm-er-edge.is-highlighted text { fill: var(--foreground); font-weight: 600; }
