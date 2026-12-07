@@ -454,6 +454,8 @@ describe("Context Atlas viewer page", () => {
     expect(panelBacklinks.innerHTML).toContain("注文仕様");
     expect(panelBacklinks.innerHTML).toContain("ER参照");
     expect(panelBacklinks.innerHTML).toContain("Wikiリンク");
+    expect(panelBacklinks.innerHTML).toContain("開く →");
+    expect(panelBacklinks.innerHTML).toContain("リンク先: <code>docs/context/order-spec.md</code>");
     expect(currentUrl).toContain("tab=backlinks");
 
     // 9. Raw Markdown toggle from another tab switches to spec and shows raw frontmatter + markdown.

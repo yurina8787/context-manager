@@ -495,7 +495,7 @@ function renderRightPane(
     .map((item) => renderDocumentArticle(item, item.document.id === activeDoc?.document.id))
     .join("\n");
 
-  const backlinksHtml = renderBacklinksList(activeDoc?.backlinks ?? []);
+  const backlinksHtml = renderBacklinksList(activeDoc?.backlinks ?? [], activeDoc?.document.id);
   const diagnosticsHtml = renderDiagnosticsList(snapshot.atlas.diagnostics);
 
   const primaryEntityForDoc =
@@ -587,7 +587,7 @@ function renderToc(toc: readonly TocEntry[], anchorPrefix: string): string {
   return `<nav class="cm-toc" aria-label="目次"><p class="cm-toc-title">目次</p><ul role="list">${items}</ul></nav>`;
 }
 
-function renderBacklinksList(backlinks: readonly BacklinkEntry[]): string {
+function renderBacklinksList(backlinks: readonly BacklinkEntry[], targetDocId?: string): string {
   if (backlinks.length === 0) {
     return '<p class="atlas-empty-inline">この文書を参照しているバックリンクはありません。</p>';
   }
@@ -597,17 +597,22 @@ function renderBacklinksList(backlinks: readonly BacklinkEntry[]): string {
         entry.reason === "er_relation"
           ? '<span class="atlas-pill atlas-pill-er">ER参照</span>'
           : '<span class="atlas-pill atlas-pill-wiki">Wikiリンク</span>';
+      const detailText =
+        entry.reason === "wiki_link"
+          ? `リンク先: <code>docs/context/${escapeHtml(entry.sourceDocId)}.md</code>（本文の <code>${escapeHtml(entry.detail)}</code> 箇所へ移動）`
+          : `リンク先: <code>docs/context/${escapeHtml(entry.sourceDocId)}.md</code> · ${escapeHtml(entry.detail)}`;
+      const targetAttr = targetDocId !== undefined ? ` data-atlas-backlink-target="${escapeHtml(targetDocId)}"` : "";
       return [
         "<li>",
-        `<button type="button" class="atlas-link-card" data-atlas-backlink-doc="${escapeHtml(entry.sourceDocId)}">`,
-        `<div class="atlas-link-card-head"><strong>${escapeHtml(entry.sourceTitle)}</strong>${badge}</div>`,
-        `<div class="atlas-link-card-sub"><code>${escapeHtml(entry.sourceDocId)}.md</code> · ${escapeHtml(entry.detail)}</div>`,
+        `<button type="button" class="atlas-link-card" data-atlas-backlink-doc="${escapeHtml(entry.sourceDocId)}" data-atlas-backlink-reason="${escapeHtml(entry.reason)}"${targetAttr}>`,
+        `<div class="atlas-link-card-head"><strong>${escapeHtml(entry.sourceTitle)}</strong>${badge}<span class="atlas-link-open">開く →</span></div>`,
+        `<div class="atlas-link-card-sub">${detailText}</div>`,
         "</button>",
         "</li>",
       ].join("");
     })
     .join("\n");
-  return `<ul class="atlas-card-list" role="list">${items}</ul>`;
+  return `<p class="atlas-panel-hint">この文書を参照している文書です。クリックするとリンク先ドキュメントを開きます。</p><ul class="atlas-card-list" role="list">${items}</ul>`;
 }
 
 function renderDiagnosticsList(diagnostics: readonly AtlasDiagnostic[]): string {
@@ -941,6 +946,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .cm-body a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 .cm-body a.cm-wikilink { font-weight: 600; background: var(--accent-soft); padding: 0 4px; border-radius: 4px; text-decoration: none; }
 .cm-body a.cm-wikilink:hover { text-decoration: underline; }
+.cm-body a.cm-wikilink.is-jump-highlight { outline: 2px solid var(--accent); outline-offset: 2px; background: var(--amber-soft); color: var(--fg); }
 .cm-body code { font-family: var(--font-mono); font-size: 0.88em; background: var(--code-bg); border: 1px solid var(--border); border-radius: 4px; padding: 0.08em 0.35em; }
 .cm-body pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-x: auto; line-height: 1.45; }
 .cm-body pre code { border: 0; background: transparent; padding: 0; font-size: 12px; }
@@ -958,11 +964,13 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .cm-body th, .cm-body td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
 .cm-body th { background: var(--card); font-weight: 600; }
 .atlas-raw { margin: 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.atlas-panel-hint { margin: 0 0 8px; font-size: 12px; color: var(--muted); }
 .atlas-card-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .atlas-link-card { width: 100%; text-align: left; font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; cursor: pointer; display: block; }
 .atlas-link-card:hover:not(.is-static) { background: var(--card-hover); border-color: var(--accent); }
 .atlas-link-card.is-static { cursor: default; }
 .atlas-link-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
+.atlas-link-open { margin-left: auto; font-size: 11.5px; font-weight: 600; color: var(--accent); white-space: nowrap; }
 .atlas-link-card-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .atlas-link-card-sub code, .atlas-link-card-head code { font-family: var(--font-mono); font-size: 11.5px; }
 .atlas-sev { font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 4px; }
@@ -1491,16 +1499,21 @@ const ATLAS_SCRIPT = `
     const blList = document.querySelector("[data-atlas-backlinks-list]");
     if (blList) {
       const links = item ? item.backlinks : [];
+      const currentDocId = item ? item.document.id : "";
       if (links.length === 0) {
         blList.innerHTML = '<p class="atlas-empty-inline">この文書を参照しているバックリンクはありません。</p>';
       } else {
-        blList.innerHTML = '<ul class="atlas-card-list" role="list">' + links.map((entry) => {
+        blList.innerHTML = '<p class="atlas-panel-hint">この文書を参照している文書です。クリックするとリンク先ドキュメントを開きます。</p><ul class="atlas-card-list" role="list">' + links.map((entry) => {
           const badge = entry.reason === "er_relation"
             ? '<span class="atlas-pill atlas-pill-er">ER参照</span>'
             : '<span class="atlas-pill atlas-pill-wiki">Wikiリンク</span>';
-          return '<li><button type="button" class="atlas-link-card" data-atlas-backlink-doc="' + esc(entry.sourceDocId) + '">' +
-            '<div class="atlas-link-card-head"><strong>' + esc(entry.sourceTitle) + "</strong>" + badge + "</div>" +
-            '<div class="atlas-link-card-sub"><code>' + esc(entry.sourceDocId) + ".md</code> · " + esc(entry.detail) + "</div></button></li>";
+          const detailText = entry.reason === "wiki_link"
+            ? 'リンク先: <code>docs/context/' + esc(entry.sourceDocId) + '.md</code>（本文の <code>' + esc(entry.detail) + '</code> 箇所へ移動）'
+            : 'リンク先: <code>docs/context/' + esc(entry.sourceDocId) + '.md</code> · ' + esc(entry.detail);
+          return '<li><button type="button" class="atlas-link-card" data-atlas-backlink-doc="' + esc(entry.sourceDocId) +
+            '" data-atlas-backlink-reason="' + esc(entry.reason) + '" data-atlas-backlink-target="' + esc(currentDocId) + '">' +
+            '<div class="atlas-link-card-head"><strong>' + esc(entry.sourceTitle) + "</strong>" + badge + '<span class="atlas-link-open">開く →</span></div>' +
+            '<div class="atlas-link-card-sub">' + detailText + "</div></button></li>";
         }).join("") + "</ul>";
       }
     }
@@ -1912,7 +1925,25 @@ const ATLAS_SCRIPT = `
     }
     const backlinkBtn = closest(event.target, "[data-atlas-backlink-doc]");
     if (backlinkBtn) {
-      selectDoc(backlinkBtn.getAttribute("data-atlas-backlink-doc"), { tab: "spec" });
+      const sourceDocId = backlinkBtn.getAttribute("data-atlas-backlink-doc");
+      const targetDocId = backlinkBtn.getAttribute("data-atlas-backlink-target");
+      state.rawMode = false;
+      selectDoc(sourceDocId, { tab: "spec" });
+      if (sourceDocId && targetDocId) {
+        const article = Array.from(document.querySelectorAll("[data-cm-doc]")).find(
+          (el) => el.getAttribute("data-cm-doc") === sourceDocId,
+        );
+        const refLink = article
+          ? Array.from(article.querySelectorAll("a[data-cm-doc-link]")).find(
+              (el) => el.getAttribute("data-cm-doc-link") === targetDocId,
+            )
+          : null;
+        if (refLink) {
+          if (typeof refLink.scrollIntoView === "function") refLink.scrollIntoView({ behavior: "smooth", block: "center" });
+          toggleClass(refLink, "is-jump-highlight", true);
+          if (typeof setTimeout === "function") setTimeout(() => toggleClass(refLink, "is-jump-highlight", false), 1800);
+        }
+      }
       return;
     }
     const diagDocBtn = closest(event.target, "[data-atlas-diag-doc]");
