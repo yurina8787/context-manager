@@ -17,14 +17,24 @@ import type { Result } from "../../domain/types.js";
 export const SERVER_NAME = "context-manager";
 export const SERVER_VERSION = "0.1.0";
 
+export interface ViewerEndpoint {
+  readonly url: string;
+  readonly port: number;
+}
+
+export interface McpServerOptions {
+  readonly ensureViewer?: () => Promise<ViewerEndpoint>;
+}
+
 const INSTRUCTIONS = [
   "Context documents are Markdown specs, skills, decisions, architecture notes, guides, and references kept for coding agents.",
   "Search with context_list_documents, read one with context_get_document, inspect the ER graph/backlinks/diagnostics with context_get_atlas, and save with context_upsert_document",
   "(omitted fields keep their stored values).",
-  "To show documents in T3 Code, call context_render_t3_view and pass its `html` to html_preview, then html_render with its `title`, or open viewer paths returned by context_get_atlas in the T3 Preview panel.",
+  "To open Context Atlas in the T3 Preview panel without starting a server manually, call context_get_atlas (which auto-starts the local viewer and returns viewer.port and viewer.path) and pass { target: { kind: 'environment-port', port: viewer.port, path: viewer.path } } to preview_open.",
+  "For an inline snapshot in chat, call context_render_t3_view and pass its `html` to html_preview, then html_render with its `title`.",
 ].join(" ");
 
-export function createMcpServer(service: ContextService): McpServer {
+export function createMcpServer(service: ContextService, options: McpServerOptions = {}): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
 
   server.registerTool(
@@ -92,20 +102,33 @@ export function createMcpServer(service: ContextService): McpServer {
     {
       title: "Get Context Atlas graph and diagnostics",
       description:
-        "Inspect the Context Atlas ER entities, relation edges, backlinks, orphan/broken-link diagnostics, and suggested T3 Preview viewer query paths (/?doc=<id>&entity=<name>).",
+        "Inspect the Context Atlas ER entities, relation edges, backlinks, orphan/broken-link diagnostics, and suggested T3 Preview viewer paths. " +
+        "When running via `context-manager mcp`, automatically starts the local Context Atlas viewer on a loopback port and returns `viewer: { port, url, path, fullUrl }` ready for T3 `preview_open`.",
       inputSchema: GetAtlasInputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     async (input) => {
       const result = await service.getAtlas(toAtlasRequest(input));
-      return toToolResult(result.ok ? { ok: true, value: formatAtlasResponse(result.value) } : result);
+      if (!result.ok) {
+        return toToolResult(result);
+      }
+      let viewer: ViewerEndpoint | undefined;
+      let viewerError: string | undefined;
+      if (options.ensureViewer !== undefined) {
+        try {
+          viewer = await options.ensureViewer();
+        } catch (error) {
+          viewerError = error instanceof Error ? error.message : String(error);
+        }
+      }
+      return toToolResult({ ok: true, value: formatAtlasResponse(result.value, viewer, viewerError) });
     },
   );
 
   return server;
 }
 
-function formatAtlasResponse(snapshot: ContextAtlasSnapshot) {
+function formatAtlasResponse(snapshot: ContextAtlasSnapshot, viewerEndpoint?: ViewerEndpoint, viewerError?: string) {
   const viewerPathFor = (docId: string, entity?: string): string => {
     const params = new URLSearchParams({ doc: docId });
     if (entity !== undefined) {
@@ -117,12 +140,23 @@ function formatAtlasResponse(snapshot: ContextAtlasSnapshot) {
     snapshot.selectedId !== null
       ? viewerPathFor(snapshot.selectedId, snapshot.selectedEntity ?? undefined)
       : "/";
+  const viewer =
+    viewerEndpoint !== undefined
+      ? {
+          port: viewerEndpoint.port,
+          url: viewerEndpoint.url,
+          path: selectedViewerPath,
+          fullUrl: new URL(selectedViewerPath, viewerEndpoint.url).href,
+        }
+      : undefined;
 
   return {
     title: snapshot.title,
     selectedId: snapshot.selectedId,
     selectedEntity: snapshot.selectedEntity,
     selectedViewerPath,
+    ...(viewer !== undefined ? { viewer } : {}),
+    ...(viewerError !== undefined ? { viewerError } : {}),
     documents: snapshot.documents.map((item) => ({
       id: item.document.id,
       title: item.document.title,
@@ -161,8 +195,8 @@ function formatAtlasResponse(snapshot: ContextAtlasSnapshot) {
   };
 }
 
-export async function serveMcpOverStdio(service: ContextService): Promise<McpServer> {
-  const server = createMcpServer(service);
+export async function serveMcpOverStdio(service: ContextService, options: McpServerOptions = {}): Promise<McpServer> {
+  const server = createMcpServer(service, options);
   await server.connect(new StdioServerTransport());
   return server;
 }

@@ -13,8 +13,8 @@ import { serializeDocumentMarkdown } from "../../domain/markdown.js";
 import type { Clock } from "../../domain/ports.js";
 import type { DocumentWarning, DomainError, Result } from "../../domain/types.js";
 import { FileDocumentRepository } from "../fs/file-document-repository.js";
-import { createViewerServer } from "../http/viewer-server.js";
-import { serveMcpOverStdio } from "../mcp/server.js";
+import { createViewerServer, type ViewerServer } from "../http/viewer-server.js";
+import { serveMcpOverStdio, type ViewerEndpoint } from "../mcp/server.js";
 
 const DEFAULT_DIR = "docs/context";
 const DEFAULT_PORT = 4173;
@@ -32,7 +32,7 @@ Commands:
   render-html         Render the T3 html_render page   [--out file] [--selected id] [--title t]
                       [--query q] [--category c] [--status s] [--tag t]... [--limit n] [--json]
   serve               Start the live local viewer on 127.0.0.1   [--port n] (default ${DEFAULT_PORT}, 0 = random)
-  mcp                 Run the MCP server over stdio
+  mcp                 Run the MCP server over stdio (auto-starts local viewer on context_get_atlas; [--port n], default 0)
 
 Options:
   --dir <path>        Documents directory (default: $CONTEXT_MANAGER_DIR or ./${DEFAULT_DIR})
@@ -100,8 +100,7 @@ async function main(argv: readonly string[]): Promise<number> {
       case "serve":
         return await serve(service, docsDir, values);
       case "mcp":
-        await serveMcpOverStdio(service);
-        return 0;
+        return await runMcp(service, docsDir, values);
       default:
         throw new UsageError(`Unknown command "${command}".`);
     }
@@ -268,6 +267,62 @@ async function serve(service: ContextService, docsDir: string, values: Values): 
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
   });
+  return 0;
+}
+
+async function runMcp(service: ContextService, docsDir: string, values: Values): Promise<number> {
+  const requestedPort = values.port === undefined ? 0 : Number(values.port);
+  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535) {
+    throw new UsageError(`Invalid port "${values.port}".`);
+  }
+  let viewer: ViewerServer | undefined;
+  let starting: Promise<ViewerEndpoint> | undefined;
+
+  const ensureViewer = (): Promise<ViewerEndpoint> => {
+    if (starting !== undefined) {
+      return starting;
+    }
+    const candidate = createViewerServer({ service, docsDir, title: "Context Atlas" });
+    starting = (async () => {
+      try {
+        const endpoint = await candidate.listen(requestedPort);
+        viewer = candidate;
+        return endpoint;
+      } catch (error) {
+        if (requestedPort !== 0) {
+          const fallback = await candidate.listen(0);
+          viewer = candidate;
+          return fallback;
+        }
+        throw error;
+      }
+    })().catch(async (error: unknown) => {
+      await candidate.close().catch(() => undefined);
+      starting = undefined;
+      throw error;
+    });
+    return starting;
+  };
+
+  let closing = false;
+  const closeViewer = () => {
+    if (closing) {
+      return;
+    }
+    closing = true;
+    const active = viewer;
+    viewer = undefined;
+    starting = undefined;
+    if (active !== undefined) {
+      void active.close();
+    }
+  };
+  process.stdin.once("end", closeViewer);
+  process.stdin.once("close", closeViewer);
+  process.once("SIGINT", closeViewer);
+  process.once("SIGTERM", closeViewer);
+
+  await serveMcpOverStdio(service, { ensureViewer });
   return 0;
 }
 

@@ -10,7 +10,7 @@ updatedAt: 2026-12-07T12:00:00.000Z
 ---
 
 > [!NOTE]
-> `context_get_atlas` が返す `viewerPath`（例: `/?doc=context-document-spec&entity=ContextDocument`）を T3 Code の Preview パネルで開くと、対象の仕様と ER テーブルにフォーカスした状態で Context Atlas を即座に閲覧できます。
+> `context_get_atlas` を呼び出すと、MCP サーバー内でそのプロジェクト専用のローカルビューアが空きポートで自動起動し、`viewer: { port, url, path, fullUrl }` を返します。手動で `serve` を実行しなくても、そのまま T3 Code の `preview_open` へ渡して縦長 Preview パネルへ開けます。
 
 ## 2 つの表示経路
 

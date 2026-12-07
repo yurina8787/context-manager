@@ -4,7 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { FileDocumentRepository } from "../../src/adapters/fs/file-document-repository.js";
-import { createMcpServer } from "../../src/adapters/mcp/server.js";
+import { createMcpServer, type McpServerOptions } from "../../src/adapters/mcp/server.js";
 import { ContextService } from "../../src/app/context-service.js";
 import { FakeClock } from "../support/clock.js";
 import { makeTempDir } from "../support/temp-dir.js";
@@ -15,10 +15,10 @@ afterEach(async () => {
   await Promise.all(clients.splice(0).map((client) => client.close()));
 });
 
-async function connect() {
+async function connect(options?: McpServerOptions) {
   const docsDir = makeTempDir();
   const service = new ContextService({ repository: new FileDocumentRepository(docsDir), clock: new FakeClock() });
-  const server = createMcpServer(service);
+  const server = createMcpServer(service, options);
   const client = new Client({ name: "test-client", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -240,5 +240,52 @@ describe("MCP server", () => {
         expect.objectContaining({ docId: "orphan-doc", path: "/?doc=orphan-doc" }),
       ]),
     );
+  });
+
+  it("includes auto-started viewer endpoint metadata when ensureViewer is configured", async () => {
+    let startCalls = 0;
+    const { client } = await connect({
+      ensureViewer: async () => {
+        startCalls += 1;
+        return { url: "http://127.0.0.1:43210/", port: 43210 };
+      },
+    });
+
+    await call(client, "context_upsert_document", {
+      id: "alpha-spec",
+      title: "Alpha Spec",
+      category: "spec",
+      body: '```er\n{"name":"Alpha","kind":"table","fields":[{"name":"id","type":"uuid","key":"pk"}]}\n```',
+    });
+
+    const atlas = await call(client, "context_get_atlas", { selectedEntity: "Alpha" });
+
+    expect(atlas.isError).toBe(false);
+    expect(startCalls).toBe(1);
+    expect(atlas.json).toMatchObject({
+      selectedViewerPath: "/?doc=alpha-spec&entity=Alpha",
+      viewer: {
+        port: 43210,
+        url: "http://127.0.0.1:43210/",
+        path: "/?doc=alpha-spec&entity=Alpha",
+        fullUrl: "http://127.0.0.1:43210/?doc=alpha-spec&entity=Alpha",
+      },
+    });
+  });
+
+  it("still returns atlas data with viewerError if ensureViewer fails", async () => {
+    const { client } = await connect({
+      ensureViewer: async () => {
+        throw new Error("port bind refused");
+      },
+    });
+
+    const atlas = await call(client, "context_get_atlas", {});
+
+    expect(atlas.isError).toBe(false);
+    expect(atlas.json).toMatchObject({
+      selectedViewerPath: "/",
+      viewerError: "port bind refused",
+    });
   });
 });

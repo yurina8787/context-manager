@@ -40,9 +40,11 @@ node dist/adapters/cli/main.js serve --port 4173
 
 ## T3 Code setup
 
-### 1. Context Atlas in T3 Preview panel (`serve` + `preview_*`)
+### 1. Context Atlas in T3 Preview panel (auto-started via MCP or manual `serve`)
 
-Start the local viewer:
+**Zero-setup via MCP (recommended):** When `context-manager` is registered as a T3 Code MCP server, calling `context_get_atlas` automatically starts a loopback Context Atlas viewer on an ephemeral port (isolated per project, closed automatically when the session ends) and returns `viewer: { port, url, path, fullUrl }`. The agent passes `{ target: { kind: "environment-port", port: viewer.port, path: viewer.path } }` directly to T3 `preview_open` with no manual `serve` command.
+
+**Manual start (optional):**
 
 ```sh
 node <repo>/dist/adapters/cli/main.js serve --dir ./docs/context --port 4173
