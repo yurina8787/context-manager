@@ -342,7 +342,7 @@ async function captureDomSnapshot(cdp, sessionId) {
         const st = getComputedStyle(el);
         return st.display !== "none" && st.visibility !== "hidden" && el.getBoundingClientRect().height > 0;
       };
-      const activeTab = document.querySelector('[data-atlas-tab][aria-selected="true"]')?.getAttribute("data-atlas-tab") ?? null;
+      const activeTab = document.querySelector('button[data-atlas-tab][aria-selected="true"]')?.getAttribute("data-atlas-tab") ?? null;
       const activeMode = document.querySelector('button[data-atlas-mode][aria-pressed="true"]')?.getAttribute("data-atlas-mode") ?? null;
       const hoveredNodes = Array.from(document.querySelectorAll("[data-atlas-entity].is-hovered")).map((el) => el.getAttribute("data-atlas-entity"));
       const neighborNodes = Array.from(document.querySelectorAll("[data-atlas-entity].is-neighbor")).map((el) => el.getAttribute("data-atlas-entity"));

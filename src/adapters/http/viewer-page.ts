@@ -89,7 +89,7 @@ export function renderViewerPage(input: ViewerPageInput): string {
     `<style>${ATLAS_CSS}</style>`,
     "</head>",
     "<body>",
-    `<div class="atlas-app" data-cm-root data-atlas-root data-atlas-mode="${mode}" data-atlas-tab="${tab}">`,
+    `<div class="atlas-app" data-cm-root data-atlas-root data-atlas-mode="${mode}">`,
     renderTopBar(input.title, input.docsDir, payload.snapshot.documents.length),
     `<div data-viewer-alert>${alerts}</div>`,
     '<div class="atlas-workspace">',
@@ -519,9 +519,9 @@ function renderRightPane(
     `<h1 class="atlas-detail-title" data-atlas-detail-title>${escapeHtml(docTitle)}</h1>`,
     '<span class="atlas-pin-badge" data-atlas-pin-badge hidden>選択中</span>',
     '<div class="atlas-detail-actions">',
-    '<button type="button" class="atlas-icon-btn" data-atlas-toggle-raw aria-pressed="false" title="Raw Markdown切替">&lt;/&gt;</button>',
-    `<button type="button" class="atlas-icon-btn" data-atlas-edit-doc${activeDoc === undefined ? " disabled" : ""} title="Markdownを編集">編集</button>`,
-    '<button type="button" class="atlas-icon-btn" data-atlas-unpin title="選択解除">×</button>',
+    '<button type="button" class="atlas-icon-btn" data-atlas-toggle-raw aria-pressed="false" title="Markdown原文を表示">Raw</button>',
+    `<button type="button" class="atlas-icon-btn" data-atlas-edit-doc${activeDoc === undefined ? " disabled" : ""} title="ドキュメントを編集">編集</button>`,
+    '<button type="button" class="atlas-icon-btn" data-atlas-unpin hidden title="ERテーブル選択を解除">解除</button>',
     "</div>",
     "</div>",
     `<div class="atlas-detail-path" data-atlas-detail-path>${escapeHtml(docPath)}</div>`,
@@ -1456,10 +1456,13 @@ const ATLAS_SCRIPT = `
       }
     }
 
+    const unpinBtn = document.querySelector("[data-atlas-unpin]");
+    if (unpinBtn) unpinBtn.hidden = !(state.pinned || Boolean(state.selectedEntity));
+
     const editBtn = document.querySelector("[data-atlas-edit-doc]");
     if (editBtn) editBtn.disabled = !item;
 
-    document.querySelectorAll("[data-atlas-tab]").forEach((btn) => {
+    document.querySelectorAll("button[data-atlas-tab]").forEach((btn) => {
       const active = btn.getAttribute("data-atlas-tab") === state.tab;
       toggleClass(btn, "is-active", active);
       btn.setAttribute("aria-selected", String(active));
@@ -1477,7 +1480,7 @@ const ATLAS_SCRIPT = `
       if (code) code.textContent = item ? item.rawMarkdown : "";
     }
     const rawBtn = document.querySelector("[data-atlas-toggle-raw]");
-    if (rawBtn) rawBtn.setAttribute("aria-pressed", String(state.rawMode));
+    if (rawBtn) rawBtn.setAttribute("aria-pressed", String(state.tab === "spec" && state.rawMode));
 
     document.querySelectorAll("[data-cm-doc]").forEach((article) => {
       article.hidden = article.getAttribute("data-cm-doc") !== (item ? item.document.id : null);
@@ -1884,7 +1887,7 @@ const ATLAS_SCRIPT = `
       syncUrl();
       return;
     }
-    const tabBtn = closest(event.target, "[data-atlas-tab]");
+    const tabBtn = closest(event.target, "button[data-atlas-tab]");
     if (tabBtn) {
       state.tab = tabBtn.getAttribute("data-atlas-tab") || "spec";
       applyRightPane();
@@ -1919,15 +1922,23 @@ const ATLAS_SCRIPT = `
     }
     const rawToggle = closest(event.target, "[data-atlas-toggle-raw]");
     if (rawToggle) {
-      state.rawMode = !state.rawMode;
+      if (state.tab !== "spec") {
+        state.tab = "spec";
+        state.rawMode = true;
+      } else {
+        state.rawMode = !state.rawMode;
+      }
       applyRightPane();
+      syncUrl();
       return;
     }
     const unpinBtn = closest(event.target, "[data-atlas-unpin]");
     if (unpinBtn) {
       state.pinned = false;
+      state.selectedEntity = null;
       applyRightPane();
       applyHoverAndCanvasHighlight();
+      syncUrl();
       return;
     }
     const focusBtn = closest(event.target, "[data-atlas-focus-entity]");

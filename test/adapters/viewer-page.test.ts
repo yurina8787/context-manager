@@ -422,11 +422,20 @@ describe("Context Atlas viewer page", () => {
     expect(dock.getAttribute("data-atlas-dock-entity")).toBe("AuditEvent");
     expect(detailTitle.textContent).toBe("監査ストリーム");
 
-    // 7. Unpinning clears pinned badge cleanly.
+    // 7. Clicking inside ER detail panel stays on ER tab, and unpinning clears selection cleanly.
+    fakeDocument.dispatchEvent({ type: "click", target: tabEr });
+    expect(panelEr.hidden).toBe(false);
+    fakeDocument.dispatchEvent({ type: "click", target: panelEr });
+    expect(panelEr.hidden).toBe(false);
+    expect(panelSpec.hidden).toBe(true);
+    expect(unpinBtn.hidden).toBe(false);
+
     fakeDocument.dispatchEvent({ type: "click", target: unpinBtn });
     expect(pinBadge.hidden).toBe(true);
+    expect(unpinBtn.hidden).toBe(true);
+    expect(nodeAudit.getAttribute("class")).not.toContain("is-selected");
 
-    // 7. Clicking wiki link switches to customer-spec and backlinks tab shows order-spec backlinks.
+    // 8. Clicking wiki link switches to customer-spec and backlinks tab shows order-spec backlinks.
     let prevented = false;
     fakeDocument.dispatchEvent({
       type: "click",
@@ -447,14 +456,19 @@ describe("Context Atlas viewer page", () => {
     expect(panelBacklinks.innerHTML).toContain("Wikiリンク");
     expect(currentUrl).toContain("tab=backlinks");
 
-    // 8. Raw Markdown toggle shows raw frontmatter + markdown.
-    fakeDocument.dispatchEvent({ type: "click", target: tabSpec });
+    // 9. Raw Markdown toggle from another tab switches to spec and shows raw frontmatter + markdown.
     fakeDocument.dispatchEvent({ type: "click", target: rawBtn });
+    expect(panelSpec.hidden).toBe(false);
     expect(rawView.hidden).toBe(false);
     expect(docsWrap.hidden).toBe(true);
     expect(rawCode.textContent).toContain("id: customer-spec");
 
-    // 9. Focus ER element button scrolls to Customer node.
+    // Clicking Raw again returns to rendered specification.
+    fakeDocument.dispatchEvent({ type: "click", target: rawBtn });
+    expect(rawView.hidden).toBe(true);
+    expect(docsWrap.hidden).toBe(false);
+
+    // 10. Focus ER element button scrolls to Customer node.
     fakeDocument.dispatchEvent({ type: "click", target: focusBtn });
     expect(nodeCustomer.scrolled).toBe(true);
   });
