@@ -54,7 +54,7 @@ export function resolveSelectedId(view: T3DocumentsView): DocumentId | undefined
 function renderRoot(documents: readonly ContextDocument[], selectedId: DocumentId | undefined): string {
   const selectedAttribute = selectedId === undefined ? "" : ` data-cm-selected="${escapeHtml(selectedId)}"`;
   if (documents.length === 0) {
-    return `<div class="cm" data-cm-root>\n<p class="cm-empty">No documents yet.</p>\n<script type="application/json" data-cm-data>[]</script>\n</div>`;
+    return `<div class="cm" data-cm-root>\n<p class="cm-empty">No documents to show.</p>\n<script type="application/json" data-cm-data>[]</script>\n</div>`;
   }
   const facets = countFacets(documents);
   const categoryOptions = DOCUMENT_CATEGORIES.filter((category) => facets.categories[category] > 0).map(

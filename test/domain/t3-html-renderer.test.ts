@@ -116,7 +116,7 @@ describe("renderT3DocumentsHtml", () => {
   it("renders an empty state without a document list", () => {
     const empty = renderT3DocumentsFragment({ title: "Empty", documents: [] });
 
-    expect(empty).toContain("No documents yet.");
+    expect(empty).toContain("No documents to show.");
     expect(empty).toContain("<script type=\"application/json\" data-cm-data>[]</script>");
   });
 });

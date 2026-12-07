@@ -1,0 +1,221 @@
+import {
+  parseDocumentId,
+  parseDocumentQueryInput,
+  parseRenderViewInput,
+  parseUpsertDocumentInput,
+  toDocumentQuery,
+} from "../contracts/schemas.js";
+import type { Clock, DocumentRepository } from "../domain/ports.js";
+import { type DocumentFacets, countFacets, searchDocuments } from "../domain/search.js";
+import {
+  type T3DocumentsView,
+  T3_HTML_MAX_LENGTH,
+  renderT3DocumentsHtml,
+  resolveSelectedId,
+} from "../domain/t3-html-renderer.js";
+import {
+  type ContextDocument,
+  type DocumentId,
+  type DocumentSummary,
+  type Result,
+  conflict,
+  err,
+  notFound,
+  ok,
+  toSummary,
+  validationError,
+} from "../domain/types.js";
+
+export interface ContextServiceDependencies {
+  readonly repository: DocumentRepository;
+  readonly clock: Clock;
+}
+
+export interface ScoredSummary extends DocumentSummary {
+  readonly score: number;
+}
+
+export interface DocumentListing {
+  readonly items: readonly ScoredSummary[];
+  /** Matches before `limit` was applied. */
+  readonly total: number;
+  /** Counts over every stored document. */
+  readonly facets: DocumentFacets;
+}
+
+export type UpsertChange = "created" | "updated" | "unchanged";
+
+export interface UpsertOutcome {
+  readonly change: UpsertChange;
+  readonly document: ContextDocument;
+}
+
+export interface RenderedT3View {
+  readonly title: string;
+  readonly html: string;
+  readonly documentCount: number;
+  readonly selectedId: DocumentId | null;
+}
+
+export const DEFAULT_VIEW_TITLE = "Context documents";
+export const DEFAULT_VIEW_LIMIT = 50;
+
+export class ContextService {
+  readonly #repository: DocumentRepository;
+  readonly #clock: Clock;
+
+  constructor({ repository, clock }: ContextServiceDependencies) {
+    this.#repository = repository;
+    this.#clock = clock;
+  }
+
+  async listDocuments(input?: unknown): Promise<Result<DocumentListing>> {
+    const query = parseDocumentQueryInput(input);
+    if (!query.ok) {
+      return query;
+    }
+    const documents = await this.#repository.list();
+    if (!documents.ok) {
+      return documents;
+    }
+    const result = searchDocuments(documents.value, query.value);
+    return ok({
+      items: result.hits.map((hit) => ({ ...toSummary(hit.document), score: hit.score })),
+      total: result.total,
+      facets: countFacets(documents.value),
+    });
+  }
+
+  async getDocument(id: unknown): Promise<Result<ContextDocument>> {
+    const parsed = parseDocumentId(id);
+    return parsed.ok ? this.#repository.getById(parsed.value) : parsed;
+  }
+
+  /**
+   * Creates the document, or merges the given fields into the stored one.
+   * Omitted fields keep their stored value; re-sending identical content is a no-op that leaves `updatedAt` untouched.
+   */
+  async upsertDocument(input: unknown): Promise<Result<UpsertOutcome>> {
+    const parsed = parseUpsertDocumentInput(input);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    const { id, expectedUpdatedAt, ...fields } = parsed.value;
+    const existing = await this.#repository.getById(id);
+    if (!existing.ok && existing.error.kind !== "not_found") {
+      return existing;
+    }
+    const current = existing.ok ? existing.value : undefined;
+
+    if (expectedUpdatedAt !== undefined && current?.updatedAt !== expectedUpdatedAt) {
+      const actual = current === undefined ? "does not exist" : `was last updated at ${current.updatedAt}`;
+      return err(conflict(id, `Document "${id}" ${actual}; expected updatedAt ${expectedUpdatedAt}.`));
+    }
+
+    if (current === undefined) {
+      if (fields.title === undefined) {
+        return err(
+          validationError("A title is required to create a document.", [
+            { path: "title", message: "Required when creating a document." },
+          ]),
+        );
+      }
+      const now = this.#clock.nowIso();
+      const created = await this.#repository.save({
+        id,
+        title: fields.title,
+        summary: fields.summary ?? "",
+        category: fields.category ?? "note",
+        status: fields.status ?? "active",
+        tags: fields.tags ?? [],
+        body: fields.body ?? "",
+        createdAt: now,
+        updatedAt: now,
+      });
+      return created.ok ? ok({ change: "created", document: created.value }) : created;
+    }
+
+    const merged: ContextDocument = {
+      ...current,
+      title: fields.title ?? current.title,
+      summary: fields.summary ?? current.summary,
+      category: fields.category ?? current.category,
+      status: fields.status ?? current.status,
+      tags: fields.tags ?? current.tags,
+      body: fields.body ?? current.body,
+    };
+    if (sameContent(current, merged)) {
+      return ok({ change: "unchanged", document: current });
+    }
+    const updated = await this.#repository.save({ ...merged, updatedAt: this.#clock.nowIso() });
+    return updated.ok ? ok({ change: "updated", document: updated.value }) : updated;
+  }
+
+  async deleteDocument(id: unknown): Promise<Result<{ readonly id: DocumentId }>> {
+    const parsed = parseDocumentId(id);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    const deleted = await this.#repository.delete(parsed.value);
+    return deleted.ok ? ok({ id: deleted.value }) : deleted;
+  }
+
+  /** Selects the documents for a T3 view; `selectedId` is always included when it exists, even if filtered out. */
+  async buildT3View(input?: unknown): Promise<Result<T3DocumentsView>> {
+    const parsed = parseRenderViewInput(input);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    const all = await this.#repository.list();
+    if (!all.ok) {
+      return all;
+    }
+    const { selectedId, title = DEFAULT_VIEW_TITLE } = parsed.value;
+    const query = toDocumentQuery({ ...parsed.value, limit: parsed.value.limit ?? DEFAULT_VIEW_LIMIT });
+    const documents = searchDocuments(all.value, query).hits.map((hit) => hit.document);
+    if (selectedId === undefined) {
+      return ok({ title, documents });
+    }
+    if (documents.some((document) => document.id === selectedId)) {
+      return ok({ title, documents, selectedId });
+    }
+    const selected = all.value.find((document) => document.id === selectedId);
+    return selected === undefined
+      ? err(notFound(selectedId))
+      : ok({ title, documents: [selected, ...documents], selectedId });
+  }
+
+  async renderT3View(input?: unknown): Promise<Result<RenderedT3View>> {
+    const view = await this.buildT3View(input);
+    if (!view.ok) {
+      return view;
+    }
+    const html = renderT3DocumentsHtml(view.value);
+    if (html.length > T3_HTML_MAX_LENGTH) {
+      return err(
+        validationError(
+          `The rendered view is ${html.length} characters, above the ${T3_HTML_MAX_LENGTH}-character html_render limit.`,
+          [{ path: "limit", message: "Narrow the view with query, category, status, tags or a smaller limit." }],
+        ),
+      );
+    }
+    return ok({
+      title: view.value.title,
+      html,
+      documentCount: view.value.documents.length,
+      selectedId: resolveSelectedId(view.value) ?? null,
+    });
+  }
+}
+
+function sameContent(left: ContextDocument, right: ContextDocument): boolean {
+  return (
+    left.title === right.title &&
+    left.summary === right.summary &&
+    left.category === right.category &&
+    left.status === right.status &&
+    left.body === right.body &&
+    left.tags.length === right.tags.length &&
+    left.tags.every((tag, index) => tag === right.tags[index])
+  );
+}
