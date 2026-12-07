@@ -169,13 +169,28 @@ describe("viewer server", () => {
     const events = await openEvents(url);
 
     expect(events.response.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
-    expect(await events.next("ready")).toContain('data: {"version":0}');
+    expect(await events.next("ready")).toContain('data: {"version":0,"watching":true}');
 
     await service.upsertDocument({ id: "fresh-doc", title: "Fresh doc" });
 
     expect(await events.next("change")).toMatch(/data: \{"version":\d+\}/);
     expect(await (await fetch(url)).text()).toContain("Fresh doc");
     expect(((await (await fetch(new URL("/api/health", url))).json()) as { version: number }).version).toBeGreaterThan(0);
+  });
+
+  it("keeps broadcasting SSE updates to remaining clients after another client disconnects", async () => {
+    const { url, service } = await start();
+    const dropped = await openEvents(url);
+    const active = await openEvents(url);
+
+    await dropped.next("ready");
+    await active.next("ready");
+
+    aborts[0]?.abort();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    await service.upsertDocument({ id: "after-drop", title: "After drop" });
+    expect(await active.next("change")).toMatch(/data: \{"version":\d+\}/);
   });
 
   it("shows corrupted files as an alert instead of failing silently", async () => {

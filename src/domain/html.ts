@@ -28,7 +28,7 @@ export function sanitizeUrl(raw: string): string | undefined {
   return scheme !== undefined && ALLOWED_SCHEMES.has(scheme) ? url : undefined;
 }
 
-/** JSON safe to place inside a <script> element: every "<" is emitted as < so "</script>" cannot close it. */
+/** JSON safe to place inside a <script> element: every "<" is emitted as `\u003c` so "</script>" cannot close it. */
 export function serializeJsonForScript(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c");
 }

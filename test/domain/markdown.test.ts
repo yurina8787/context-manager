@@ -246,4 +246,42 @@ describe("extractToc", () => {
     }
     expect(extractToc(markdown).map((entry) => entry.anchor)).toEqual(["a", "a-1", "section"]);
   });
+
+  it("never collides when a heading already contains a numeric suffix", () => {
+    const markdown = "# foo\n# foo\n# foo-1\n# foo";
+    const anchors = extractToc(markdown).map((entry) => entry.anchor);
+
+    expect(anchors).toEqual(["foo", "foo-1", "foo-1-1", "foo-2"]);
+    expect(new Set(anchors).size).toBe(anchors.length);
+  });
+});
+
+describe("markdown resilience and linear-time parsing", () => {
+  it("caps nesting depth without throwing on deeply nested blockquotes or lists", () => {
+    const deepQuote = `${"> ".repeat(2_000)}deep`;
+    const deepList = Array.from({ length: 1_200 }, (_, i) => `${"  ".repeat(i)}- item`).join("\n");
+
+    expect(() => renderMarkdownToSafeHtml(deepQuote)).not.toThrow();
+    expect(renderMarkdownToSafeHtml(deepQuote)).toContain("deep");
+    expect(() => renderMarkdownToSafeHtml(deepList)).not.toThrow();
+    expect(renderMarkdownToSafeHtml(deepList)).toContain("item");
+  });
+
+  it("renders pathological inline and block inputs in linear time", () => {
+    const cases = [
+      "*a ".repeat(20_000),
+      "[a](".repeat(20_000),
+      `${"[a](".repeat(20_000)})`,
+      `# a${" ".repeat(40_000)}`,
+      `| a | b |\n| --- | --- |${" ".repeat(40_000)}`,
+    ];
+
+    for (const input of cases) {
+      const start = performance.now();
+      const html = renderMarkdownToSafeHtml(input);
+      const elapsedMs = performance.now() - start;
+      expect(html.length).toBeGreaterThan(0);
+      expect(elapsedMs).toBeLessThan(500);
+    }
+  });
 });

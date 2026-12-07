@@ -254,25 +254,28 @@ export function extractToc(markdown: string): readonly TocEntry[] {
   return renderDocument(markdown, "").toc;
 }
 
+const MAX_BLOCK_NESTING = 32;
+const MAX_INLINE_NESTING = 32;
+const MAX_URL_PARENS = 16;
+
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-const HEADING = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/;
-const RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const HEADING_OPEN = /^ {0,3}(#{1,6})[ \t]+(.+)$/;
 const BLOCKQUOTE = /^ {0,3}>/;
 const LIST_ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])(?:([ \t]+)(.*))?$/;
-const TABLE_DELIMITER = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+const TABLE_CELL_DELIMITER = /^:?-+:?$/;
 
 interface RenderState {
   readonly prefix: string;
   readonly toc: TocEntry[];
-  readonly anchors: Map<string, number>;
+  readonly anchors: Set<string>;
 }
 
 function renderDocument(markdown: string, prefix: string): { html: string; toc: readonly TocEntry[] } {
   const lines = normalizeBody(markdown)
     .split("\n")
     .map((line) => line.replace(/^\t+/, (tabs) => "    ".repeat(tabs.length)));
-  const state: RenderState = { prefix, toc: [], anchors: new Map() };
-  const html = renderBlocks(parseBlocks(lines), state, false);
+  const state: RenderState = { prefix, toc: [], anchors: new Set() };
+  const html = renderBlocks(parseBlocks(lines, 0), state, false);
   return { html, toc: state.toc };
 }
 
@@ -298,28 +301,78 @@ function openFence(line: string): { marker: string; language: string } | undefin
   return { marker, language: /^[A-Za-z0-9_+#.-]{1,32}$/.test(language) ? language : "" };
 }
 
+function parseHeadingLine(line: string): { depth: HeadingDepth; text: string } | undefined {
+  const trimmed = line.trimEnd();
+  const match = HEADING_OPEN.exec(trimmed);
+  if (match === null) {
+    return undefined;
+  }
+  const hashes = match[1] ?? "#";
+  let text = match[2] ?? "";
+  let end = text.length;
+  while (end > 0 && text[end - 1] === "#") {
+    end -= 1;
+  }
+  if (end < text.length && end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) {
+    text = text.slice(0, end).trimEnd();
+  }
+  return { depth: Math.min(hashes.length, 4) as HeadingDepth, text };
+}
+
+function isRuleLine(line: string): boolean {
+  if (indentation(line) > 3) {
+    return false;
+  }
+  const trimmed = line.trim();
+  const marker = trimmed[0];
+  if (marker !== "-" && marker !== "*" && marker !== "_") {
+    return false;
+  }
+  let count = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const char = trimmed[i];
+    if (char === marker) {
+      count += 1;
+    } else if (char !== " " && char !== "\t") {
+      return false;
+    }
+  }
+  return count >= 3;
+}
+
+function isTableDelimiterLine(line: string): boolean {
+  if (indentation(line) > 3) {
+    return false;
+  }
+  const trimmed = line.trim();
+  if (trimmed === "" || !trimmed.includes("-")) {
+    return false;
+  }
+  const cells = splitTableRow(trimmed);
+  return cells.length > 0 && cells.every((cell) => TABLE_CELL_DELIMITER.test(cell));
+}
+
 function isTableStart(lines: readonly string[], index: number): boolean {
   const header = lines[index];
   const delimiter = lines[index + 1];
-  if (header === undefined || delimiter === undefined || !header.includes("|") || !TABLE_DELIMITER.test(delimiter)) {
+  if (header === undefined || delimiter === undefined || !header.includes("|") || !isTableDelimiterLine(delimiter)) {
     return false;
   }
   return splitTableRow(header).length === splitTableRow(delimiter).length;
 }
 
-function startsBlock(lines: readonly string[], index: number): boolean {
+function startsBlock(lines: readonly string[], index: number, depth = 0): boolean {
   const line = lines[index] ?? "";
   return (
     openFence(line) !== undefined ||
-    HEADING.test(line) ||
-    RULE.test(line) ||
-    BLOCKQUOTE.test(line) ||
-    LIST_ITEM.test(line) ||
+    parseHeadingLine(line) !== undefined ||
+    isRuleLine(line) ||
+    (depth < MAX_BLOCK_NESTING && (BLOCKQUOTE.test(line) || LIST_ITEM.test(line))) ||
     isTableStart(lines, index)
   );
 }
 
-function parseBlocks(lines: readonly string[]): Block[] {
+function parseBlocks(lines: readonly string[], depth = 0): Block[] {
   const blocks: Block[] = [];
   let index = 0;
   while (index < lines.length) {
@@ -334,7 +387,7 @@ function parseBlocks(lines: readonly string[]): Block[] {
       index += 1;
       while (index < lines.length) {
         const candidate = lines[index] ?? "";
-        const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(candidate)?.[1];
+        const close = /^ {0,3}(`{3,}|~{3,})$/.exec(candidate.trimEnd())?.[1];
         if (close !== undefined && close[0] === fence.marker[0] && close.length >= fence.marker.length) {
           index += 1;
           break;
@@ -345,29 +398,28 @@ function parseBlocks(lines: readonly string[]): Block[] {
       blocks.push({ type: "code", language: fence.language, code: code.join("\n") });
       continue;
     }
-    const heading = HEADING.exec(line);
-    if (heading !== null) {
-      const depth = Math.min((heading[1] ?? "#").length, 4) as HeadingDepth;
-      blocks.push({ type: "heading", depth, text: heading[2] ?? "" });
+    const heading = parseHeadingLine(line);
+    if (heading !== undefined) {
+      blocks.push({ type: "heading", depth: heading.depth, text: heading.text });
       index += 1;
       continue;
     }
-    if (RULE.test(line)) {
+    if (isRuleLine(line)) {
       blocks.push({ type: "rule" });
       index += 1;
       continue;
     }
-    if (BLOCKQUOTE.test(line)) {
+    if (depth < MAX_BLOCK_NESTING && BLOCKQUOTE.test(line)) {
       const inner: string[] = [];
       while (index < lines.length && BLOCKQUOTE.test(lines[index] ?? "")) {
         inner.push((lines[index] ?? "").replace(/^ {0,3}> ?/, ""));
         index += 1;
       }
-      blocks.push({ type: "blockquote", blocks: parseBlocks(inner) });
+      blocks.push({ type: "blockquote", blocks: parseBlocks(inner, depth + 1) });
       continue;
     }
-    if (LIST_ITEM.test(line)) {
-      const list = parseList(lines, index);
+    if (depth < MAX_BLOCK_NESTING && LIST_ITEM.test(line)) {
+      const list = parseList(lines, index, depth);
       blocks.push(list.block);
       index = list.next;
       continue;
@@ -380,7 +432,7 @@ function parseBlocks(lines: readonly string[]): Block[] {
     }
     const paragraph: string[] = [line.trimStart()];
     index += 1;
-    while (index < lines.length && !isBlank(lines[index] ?? "") && !startsBlock(lines, index)) {
+    while (index < lines.length && !isBlank(lines[index] ?? "") && !startsBlock(lines, index, depth)) {
       paragraph.push((lines[index] ?? "").trimStart());
       index += 1;
     }
@@ -393,7 +445,7 @@ function listMarkerKind(marker: string): string {
   return /^\d/.test(marker) ? `ordered${marker.slice(-1)}` : `bullet${marker}`;
 }
 
-function parseList(lines: readonly string[], start: number): { block: Block; next: number } {
+function parseList(lines: readonly string[], start: number, depth: number): { block: Block; next: number } {
   const first = LIST_ITEM.exec(lines[start] ?? "");
   const firstMarker = first?.[2] ?? "-";
   const kind = listMarkerKind(firstMarker);
@@ -440,7 +492,7 @@ function parseList(lines: readonly string[], start: number): { block: Block; nex
         index += 1;
         continue;
       }
-      if (!previousBlank && !startsBlock(lines, index)) {
+      if (!previousBlank && !startsBlock(lines, index, depth)) {
         itemLines.push(line.trim());
         index += 1;
         continue;
@@ -453,7 +505,7 @@ function parseList(lines: readonly string[], start: number): { block: Block; nex
     if (taskMatch !== null) {
       itemLines[0] = (itemLines[0] ?? "").slice(taskMatch[0].length);
     }
-    items.push({ task, blocks: parseBlocks(itemLines) });
+    items.push({ task, blocks: parseBlocks(itemLines, depth + 1) });
   }
 
   const startNumber = ordered ? Number.parseInt(firstMarker, 10) : 1;
@@ -560,9 +612,18 @@ function slugify(text: string): string {
 
 function allocateAnchor(state: RenderState, text: string): string {
   const base = slugify(text);
-  const seen = state.anchors.get(base) ?? 0;
-  state.anchors.set(base, seen + 1);
-  return seen === 0 ? base : `${base}-${seen}`;
+  if (!state.anchors.has(base)) {
+    state.anchors.add(base);
+    return base;
+  }
+  let suffix = 1;
+  let candidate = `${base}-${suffix}`;
+  while (state.anchors.has(candidate)) {
+    suffix += 1;
+    candidate = `${base}-${suffix}`;
+  }
+  state.anchors.add(candidate);
+  return candidate;
 }
 
 const ESCAPABLE = new Set("\\`*_{}[]()#+-.!|~<>\"'");
@@ -570,7 +631,27 @@ const HARD_BREAK = / {2,}\n/y;
 const AUTOLINK = /<(https?:\/\/[^\s<>]+)>/y;
 const WORD_CHAR = /[\p{L}\p{N}]/u;
 
-function renderInline(text: string, allowLinks: boolean): string {
+interface InlineMemo {
+  readonly noBacktickFrom: Map<number, number>;
+  readonly noEmphasisFrom: Map<string, number>;
+  readonly lastCloseBracket: number;
+  readonly lastCloseParen: number;
+}
+
+function createInlineMemo(text: string): InlineMemo {
+  return {
+    noBacktickFrom: new Map(),
+    noEmphasisFrom: new Map(),
+    lastCloseBracket: text.lastIndexOf("]"),
+    lastCloseParen: text.lastIndexOf(")"),
+  };
+}
+
+function renderInline(text: string, allowLinks: boolean, depth = 0): string {
+  if (depth >= MAX_INLINE_NESTING) {
+    return escapeHtml(text);
+  }
+  const memo = createInlineMemo(text);
   let html = "";
   let index = 0;
   while (index < text.length) {
@@ -592,7 +673,7 @@ function renderInline(text: string, allowLinks: boolean): string {
 
     if (char === "`") {
       const run = runLength(text, index, "`");
-      const close = findBacktickClose(text, index + run, run);
+      const close = findBacktickClose(text, index + run, run, memo);
       if (close !== -1) {
         let code = text.slice(index + run, close).replace(/\n/g, " ");
         if (code.length > 2 && code.startsWith(" ") && code.endsWith(" ") && code.trim() !== "") {
@@ -608,9 +689,9 @@ function renderInline(text: string, allowLinks: boolean): string {
     }
 
     if (allowLinks && (char === "[" || (char === "!" && text[index + 1] === "["))) {
-      const link = parseLink(text, char === "!" ? index + 1 : index);
+      const link = parseLink(text, char === "!" ? index + 1 : index, memo);
       if (link !== undefined) {
-        html += renderLink(link.label, link.url);
+        html += renderLink(link.label, link.url, depth + 1);
         index = link.end;
         continue;
       }
@@ -621,14 +702,14 @@ function renderInline(text: string, allowLinks: boolean): string {
       const autolink = AUTOLINK.exec(text);
       if (autolink !== null) {
         const url = autolink[1] ?? "";
-        html += renderLink(escapeMarkdown(url), url);
+        html += renderLink(escapeMarkdown(url), url, depth + 1);
         index += autolink[0].length;
         continue;
       }
     }
 
     if (char === "*" || char === "_" || char === "~") {
-      const emphasis = parseEmphasis(text, index, allowLinks);
+      const emphasis = parseEmphasis(text, index, allowLinks, memo, depth);
       if (emphasis !== undefined) {
         html += emphasis.html;
         index = emphasis.end;
@@ -667,7 +748,11 @@ function runLength(text: string, start: number, char: string): number {
   return end - start;
 }
 
-function findBacktickClose(text: string, from: number, run: number): number {
+function findBacktickClose(text: string, from: number, run: number, memo?: InlineMemo): number {
+  const miss = memo?.noBacktickFrom.get(run);
+  if (miss !== undefined && from >= miss) {
+    return -1;
+  }
   let index = text.indexOf("`", from);
   while (index !== -1) {
     const length = runLength(text, index, "`");
@@ -676,11 +761,12 @@ function findBacktickClose(text: string, from: number, run: number): number {
     }
     index = text.indexOf("`", index + length);
   }
+  memo?.noBacktickFrom.set(run, from);
   return -1;
 }
 
-function renderLink(labelMarkdown: string, rawUrl: string): string {
-  const label = renderInline(labelMarkdown, false);
+function renderLink(labelMarkdown: string, rawUrl: string, depth: number): string {
+  const label = renderInline(labelMarkdown, false, depth);
   const href = sanitizeUrl(rawUrl);
   if (href === undefined) {
     return label;
@@ -689,7 +775,10 @@ function renderLink(labelMarkdown: string, rawUrl: string): string {
   return `<a href="${escapeHtml(href)}"${external}>${label === "" ? escapeHtml(href) : label}</a>`;
 }
 
-function parseLink(text: string, open: number): { label: string; url: string; end: number } | undefined {
+function parseLink(text: string, open: number, memo: InlineMemo): { label: string; url: string; end: number } | undefined {
+  if (open >= memo.lastCloseBracket || open >= memo.lastCloseParen) {
+    return undefined;
+  }
   let depth = 0;
   let index = open;
   let labelEnd = -1;
@@ -701,7 +790,7 @@ function parseLink(text: string, open: number): { label: string; url: string; en
     }
     if (char === "`") {
       const run = runLength(text, index, "`");
-      const close = findBacktickClose(text, index + run, run);
+      const close = findBacktickClose(text, index + run, run, memo);
       index = close === -1 ? index + run : close + run;
       continue;
     }
@@ -716,7 +805,7 @@ function parseLink(text: string, open: number): { label: string; url: string; en
     }
     index += 1;
   }
-  if (labelEnd === -1 || text[labelEnd + 1] !== "(") {
+  if (labelEnd === -1 || text[labelEnd + 1] !== "(" || labelEnd + 2 > memo.lastCloseParen) {
     return undefined;
   }
   let cursor = labelEnd + 2;
@@ -741,6 +830,9 @@ function parseLink(text: string, open: number): { label: string; url: string; en
       }
       if (char === "(") {
         parens += 1;
+        if (parens > MAX_URL_PARENS) {
+          return undefined;
+        }
       } else if (char === ")") {
         if (parens === 0) {
           break;
@@ -771,7 +863,13 @@ function parseLink(text: string, open: number): { label: string; url: string; en
   return { label: text.slice(open + 1, labelEnd), url, end: cursor + 1 };
 }
 
-function parseEmphasis(text: string, start: number, allowLinks: boolean): { html: string; end: number } | undefined {
+function parseEmphasis(
+  text: string,
+  start: number,
+  allowLinks: boolean,
+  memo: InlineMemo,
+  depth: number,
+): { html: string; end: number } | undefined {
   const char = text[start] ?? "";
   const run = runLength(text, start, char);
   const after = text[start + run];
@@ -785,11 +883,11 @@ function parseEmphasis(text: string, start: number, allowLinks: boolean): { html
   if (size === 0 || (char !== "~" && run > 3)) {
     return undefined;
   }
-  const close = findEmphasisClose(text, start + size, char, size);
+  const close = findEmphasisClose(text, start + size, char, size, memo);
   if (close === -1) {
     return undefined;
   }
-  const inner = renderInline(text.slice(start + size, close), allowLinks);
+  const inner = renderInline(text.slice(start + size, close), allowLinks, depth + 1);
   const wrapped =
     char === "~"
       ? `<del>${inner}</del>`
@@ -801,7 +899,12 @@ function parseEmphasis(text: string, start: number, allowLinks: boolean): { html
   return { html: wrapped, end: close + size };
 }
 
-function findEmphasisClose(text: string, from: number, char: string, size: number): number {
+function findEmphasisClose(text: string, from: number, char: string, size: number, memo: InlineMemo): number {
+  const key = `${char}:${size}`;
+  const miss = memo.noEmphasisFrom.get(key);
+  if (miss !== undefined && from >= miss) {
+    return -1;
+  }
   let index = from;
   while (index < text.length) {
     const current = text[index];
@@ -811,7 +914,7 @@ function findEmphasisClose(text: string, from: number, char: string, size: numbe
     }
     if (current === "`") {
       const run = runLength(text, index, "`");
-      const close = findBacktickClose(text, index + run, run);
+      const close = findBacktickClose(text, index + run, run, memo);
       index = close === -1 ? index + run : close + run;
       continue;
     }
@@ -832,5 +935,6 @@ function findEmphasisClose(text: string, from: number, char: string, size: numbe
     }
     index += 1;
   }
+  memo.noEmphasisFrom.set(key, from);
   return -1;
 }

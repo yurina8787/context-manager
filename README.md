@@ -39,7 +39,7 @@ Register the stdio MCP server in T3 Code via `t3_mcp_server_update`:
 ```json
 {
   "command": "node",
-  "args": ["/home/neko/storage/t3/context-manager/dist/adapters/cli/main.js", "mcp", "--dir", "/path/to/docs/context"]
+  "args": ["<repo>/dist/adapters/cli/main.js", "mcp", "--dir", "/path/to/docs/context"]
 }
 ```
 

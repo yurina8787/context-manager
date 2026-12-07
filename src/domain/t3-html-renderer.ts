@@ -14,7 +14,6 @@ export const T3_HTML_MAX_LENGTH = 512_000;
 
 export interface T3DocumentsView {
   readonly title: string;
-  /** Documents in display order. */
   readonly documents: readonly ContextDocument[];
   readonly selectedId?: DocumentId;
 }
@@ -113,7 +112,14 @@ function renderListItem(document: ContextDocument, selected: boolean): string {
 
 function renderArticle(document: ContextDocument, selected: boolean): string {
   const anchorPrefix = `${document.id}--`;
-  const toc = extractToc(document.body);
+  let toc: readonly TocEntry[] = [];
+  let bodyHtml: string;
+  try {
+    toc = extractToc(document.body);
+    bodyHtml = renderMarkdownToSafeHtml(document.body, { anchorPrefix });
+  } catch {
+    bodyHtml = `<pre><code>${escapeHtml(document.body)}</code></pre>`;
+  }
   const badges = [
     `<span class="cm-badge">${label(document.category)}</span>`,
     `<span class="cm-badge">${label(document.status)}</span>`,
@@ -128,7 +134,7 @@ function renderArticle(document: ContextDocument, selected: boolean): string {
     `<p class="cm-doc-meta">${escapeHtml(document.id)} · Updated ${escapeHtml(document.updatedAt.slice(0, 10))}</p>`,
     "</header>",
     renderToc(toc, anchorPrefix),
-    `<div class="cm-body">\n${renderMarkdownToSafeHtml(document.body, { anchorPrefix })}\n</div>`,
+    `<div class="cm-body">\n${bodyHtml}\n</div>`,
     "</article>",
   ]
     .filter((part) => part !== "")

@@ -23,7 +23,7 @@ updatedAt: 2026-12-07T10:34:34.420Z
 ```json
 {
   "command": "node",
-  "args": ["/home/neko/storage/t3/context-manager/dist/adapters/cli/main.js", "mcp", "--dir", "/path/to/docs/context"]
+  "args": ["<repo>/dist/adapters/cli/main.js", "mcp", "--dir", "/path/to/docs/context"]
 }
 ```
 

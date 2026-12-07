@@ -51,6 +51,7 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
   const title = options.title ?? "Context documents";
   const clients = new Set<ServerResponse>();
   let version = 0;
+  let watching = false;
   let watcher: FSWatcher | undefined;
   let debounce: NodeJS.Timeout | undefined;
   let heartbeat: NodeJS.Timeout | undefined;
@@ -91,7 +92,7 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
         connection: "keep-alive",
         "x-content-type-options": "nosniff",
       });
-      response.write(`retry: 2000\nevent: ready\ndata: ${JSON.stringify({ version })}\n\n`);
+      response.write(`retry: 2000\nevent: ready\ndata: ${JSON.stringify({ version, watching })}\n\n`);
       clients.add(response);
       request.on("close", () => clients.delete(response));
       return;
@@ -155,7 +156,12 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
     async listen(port = 0) {
       await mkdir(docsDir, { recursive: true });
       watcher = watch(docsDir, { persistent: false }, onFileChange);
-      watcher.on("error", () => watcher?.close());
+      watching = true;
+      watcher.on("error", () => {
+        watching = false;
+        watcher?.close();
+        broadcast("watcher_error", { watching: false });
+      });
       heartbeat = setInterval(() => {
         for (const client of clients) {
           client.write(": ping\n\n");

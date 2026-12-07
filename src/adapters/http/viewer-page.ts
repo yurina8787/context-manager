@@ -159,11 +159,18 @@ const VIEWER_SCRIPT = `
   if (!("EventSource" in window)) { setLive("Live refresh unavailable", "off"); return; }
   let connectedBefore = false;
   const events = new EventSource("/api/events");
-  events.addEventListener("ready", () => {
-    setLive("Live", "on");
-    if (connectedBefore) refresh();
+  events.addEventListener("ready", (event) => {
+    let watching = true;
+    try { watching = JSON.parse(event.data || "{}").watching !== false; } catch {}
+    if (!watching) {
+      setLive("Watcher stopped", "error");
+    } else {
+      setLive("Live", "on");
+      if (connectedBefore) refresh();
+    }
     connectedBefore = true;
   });
+  events.addEventListener("watcher_error", () => setLive("Watcher stopped", "error"));
   events.addEventListener("error", () => setLive("Reconnecting…", "off"));
   events.addEventListener("change", refresh);
 })();
