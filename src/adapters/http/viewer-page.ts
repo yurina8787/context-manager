@@ -14,7 +14,7 @@ import {
 } from "../../domain/types.js";
 
 export type AtlasViewMode = "context" | "logical" | "physical";
-export type AtlasDetailTab = "spec" | "backlinks" | "diagnostics";
+export type AtlasDetailTab = "er" | "spec" | "backlinks" | "diagnostics";
 
 export interface ViewerPageInput {
   readonly title: string;
@@ -96,7 +96,7 @@ export function renderViewerPage(input: ViewerPageInput): string {
     '<div class="atlas-drawer-backdrop" data-atlas-close-drawer hidden></div>',
     renderLeftPane(payload.snapshot, activeDoc),
     renderCenterPane(payload.snapshot, mode, activeEntity),
-    renderRightPane(payload.snapshot, activeDoc, activeEntity, tab),
+    renderRightPane(payload.snapshot, activeDoc, activeEntity, mode, tab),
     "</div>",
     renderEditorModal(),
     `<script type="application/json" data-atlas-state>${serializeJsonForScript(payload)}</script>`,
@@ -283,7 +283,7 @@ function renderCenterPane(
     '<div class="atlas-pane-head">',
     '<div class="atlas-canvas-title">',
     '<span class="atlas-mono-badge">dynamic-er</span>',
-    '<span class="atlas-hint">テーブルに hover で詳細表示・クリックで右パネルに固定</span>',
+    '<span class="atlas-hint">hover で関連線を強調・クリックで詳細を表示</span>',
     "</div>",
     '<div class="atlas-canvas-controls">',
     `<div class="atlas-segmented" role="group" aria-label="ER表示モード">${modeBtn("context", "コンテキスト")}${modeBtn("logical", "論理")}${modeBtn("physical", "物理")}</div>`,
@@ -482,6 +482,7 @@ function renderRightPane(
   snapshot: ContextAtlasSnapshot,
   activeDoc: AtlasDocumentItem | undefined,
   activeEntity: PositionedEntity | undefined,
+  mode: AtlasViewMode,
   tab: AtlasDetailTab,
 ): string {
   const docTitle = activeDoc?.document.title ?? "ドキュメント未選択";
@@ -489,6 +490,7 @@ function renderRightPane(
   const backlinkCount = activeDoc?.backlinks.length ?? 0;
   const diagCount = snapshot.atlas.diagnostics.length;
 
+  const erDetailHtml = renderHoverDockHtml(snapshot, activeEntity, mode, false, activeEntity !== undefined);
   const articlesHtml = snapshot.documents
     .map((item) => renderDocumentArticle(item, item.document.id === activeDoc?.document.id))
     .join("\n");
@@ -515,21 +517,23 @@ function renderRightPane(
     '<header class="atlas-detail-head">',
     '<div class="atlas-detail-title-row">',
     `<h1 class="atlas-detail-title" data-atlas-detail-title>${escapeHtml(docTitle)}</h1>`,
-    '<span class="atlas-pin-badge" data-atlas-pin-badge hidden>固定中</span>',
+    '<span class="atlas-pin-badge" data-atlas-pin-badge hidden>選択中</span>',
     '<div class="atlas-detail-actions">',
     '<button type="button" class="atlas-icon-btn" data-atlas-toggle-raw aria-pressed="false" title="Raw Markdown切替">&lt;/&gt;</button>',
     `<button type="button" class="atlas-icon-btn" data-atlas-edit-doc${activeDoc === undefined ? " disabled" : ""} title="Markdownを編集">編集</button>`,
-    '<button type="button" class="atlas-icon-btn" data-atlas-unpin title="固定解除">×</button>',
+    '<button type="button" class="atlas-icon-btn" data-atlas-unpin title="選択解除">×</button>',
     "</div>",
     "</div>",
     `<div class="atlas-detail-path" data-atlas-detail-path>${escapeHtml(docPath)}</div>`,
     "</header>",
     '<div class="atlas-tabs" role="tablist" aria-label="詳細タブ">',
+    tabBtn("er", "ER詳細"),
     tabBtn("spec", "仕様"),
     tabBtn("backlinks", "バックリンク", backlinkCount),
     tabBtn("diagnostics", "検査", diagCount),
     "</div>",
     '<div class="atlas-detail-body">',
+    `<div class="atlas-tab-panel" data-atlas-panel="er"${tab !== "er" ? " hidden" : ""} data-atlas-er-detail>${erDetailHtml}</div>`,
     `<div class="atlas-tab-panel" data-atlas-panel="spec"${tab !== "spec" ? " hidden" : ""}>`,
     `<div class="atlas-docs-container" data-atlas-docs>${articlesHtml}${snapshot.documents.length === 0 ? '<p class="atlas-empty-inline">表示するドキュメントがありません。</p>' : ""}</div>`,
     `<pre class="atlas-raw" hidden data-atlas-raw-view><code>${escapeHtml(activeDoc?.rawMarkdown ?? "")}</code></pre>`,
@@ -1003,8 +1007,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
   .atlas-pane-head { padding: 6px 10px; gap: 6px; }
   .atlas-hint { display: none; }
   .atlas-canvas-viewport { min-height: 0; }
-  .atlas-hover-dock { display: none; position: absolute; left: 8px; right: 8px; bottom: 8px; max-height: 68%; overflow-y: auto; z-index: 15; border: 1px solid var(--accent); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); padding: 10px 12px; }
-  .atlas-hover-dock[data-hovering="true"] { display: block; }
+  .atlas-hover-dock { display: none !important; }
   .atlas-detail { border-left: 0; min-height: 0; }
   .atlas-detail-head { padding: 8px 10px; }
   .atlas-tabs { padding: 0 10px; }
@@ -1067,7 +1070,7 @@ const ATLAS_SCRIPT = `
   };
   const params = readParams();
   const validMode = (m) => (m === "context" || m === "logical" || m === "physical" ? m : null);
-  const validTab = (t) => (t === "spec" || t === "backlinks" || t === "diagnostics" ? t : null);
+  const validTab = (t) => (t === "er" || t === "spec" || t === "backlinks" || t === "diagnostics" ? t : null);
 
   let snapshot = initialPayload.snapshot;
   const state = {
@@ -1121,13 +1124,7 @@ const ATLAS_SCRIPT = `
     return custom ? { x: custom.x, y: custom.y } : { x: entity.x, y: entity.y };
   };
 
-  const activePreviewDocId = () => {
-    if (!state.pinned && state.hoveredEntity) {
-      const ent = getEntity(state.hoveredEntity);
-      if (ent && getDocItem(ent.docId)) return ent.docId;
-    }
-    return state.selectedDocId;
-  };
+  const activePreviewDocId = () => state.selectedDocId;
 
   const keyPillHtml = (key) => {
     if (key === "pk") return '<span class="atlas-key atlas-key-pk">PK</span>';
@@ -1135,15 +1132,15 @@ const ATLAS_SCRIPT = `
     return '<span class="atlas-key atlas-key-none">—</span>';
   };
 
-  const renderDockHtml = (entity, isHovering) => {
+  const renderDockHtml = (entity) => {
     if (!entity) {
-      return '<div class="atlas-dock-empty">ERテーブルにホバーすると詳細（カラム定義・リレーション・参照文書）が表示されます。</div>';
+      return '<div class="atlas-dock-empty">ERテーブルをクリックすると詳細（カラム定義・リレーション・参照文書）が表示されます。</div>';
     }
     const owner = getDocItem(entity.docId);
     const outgoing = snapshot.atlas.edges.filter((edge) => edge.from === entity.name);
     const incoming = snapshot.atlas.edges.filter((edge) => !edge.broken && edge.to === entity.name);
-    const stateLabel = isHovering ? "ホバー中" : state.pinned ? "固定中" : "選択中";
-    const stateClass = isHovering ? "is-hover" : "is-pinned";
+    const stateLabel = state.pinned ? "選択中" : "表示中";
+    const stateClass = "is-pinned";
 
     let thead = "";
     let tbody = "";
@@ -1383,12 +1380,18 @@ const ATLAS_SCRIPT = `
       toggleClass(node, "is-dimmed", dimByHover || dimBySearch);
     });
 
+    const selectedEntityObj =
+      (state.selectedEntity ? getEntity(state.selectedEntity) : null) || getEntityForDoc(activePreviewDocId());
+    const detailHtml = renderDockHtml(selectedEntityObj);
     const dock = document.querySelector("[data-atlas-hover-dock]");
     if (dock) {
-      const dockEntity = (hovered ? getEntity(hovered) : null) || (state.selectedEntity ? getEntity(state.selectedEntity) : null) || getEntityForDoc(activePreviewDocId());
-      dock.setAttribute("data-atlas-dock-entity", dockEntity ? dockEntity.name : "");
-      dock.setAttribute("data-hovering", hovered ? "true" : "false");
-      dock.innerHTML = renderDockHtml(dockEntity, Boolean(hovered));
+      dock.setAttribute("data-atlas-dock-entity", selectedEntityObj ? selectedEntityObj.name : "");
+      dock.innerHTML = detailHtml;
+    }
+    const erPanel = document.querySelector("[data-atlas-er-detail]");
+    if (erPanel) {
+      erPanel.setAttribute("data-atlas-dock-entity", selectedEntityObj ? selectedEntityObj.name : "");
+      erPanel.innerHTML = detailHtml;
     }
   };
 
@@ -1436,9 +1439,7 @@ const ATLAS_SCRIPT = `
   };
 
   const applyRightPane = () => {
-    const previewDocId = activePreviewDocId();
-    const item = getDocItem(previewDocId);
-    const isHoverPreview = Boolean(!state.pinned && state.hoveredEntity && item && item.document.id !== state.selectedDocId);
+    const item = getDocItem(activePreviewDocId());
 
     const titleEl = document.querySelector("[data-atlas-detail-title]");
     if (titleEl) titleEl.textContent = item ? item.document.title : "ドキュメント未選択";
@@ -1446,14 +1447,10 @@ const ATLAS_SCRIPT = `
     if (pathEl) pathEl.textContent = item ? "docs/context/" + item.document.id + ".md" : "docs/context/";
     const pinBadge = document.querySelector("[data-atlas-pin-badge]");
     if (pinBadge) {
-      if (isHoverPreview) {
-        pinBadge.hidden = false;
-        pinBadge.setAttribute("data-state", "preview");
-        pinBadge.textContent = "プレビュー中";
-      } else if (state.pinned && item) {
+      if (state.pinned && item) {
         pinBadge.hidden = false;
         pinBadge.setAttribute("data-state", "pinned");
-        pinBadge.textContent = "固定中";
+        pinBadge.textContent = "選択中";
       } else {
         pinBadge.hidden = true;
       }
@@ -1795,7 +1792,7 @@ const ATLAS_SCRIPT = `
     drag = null;
   });
 
-  // Hover & Focus events for ER nodes (PRIMARY INTERACTION)
+  // Hover & Focus events for ER nodes (highlight lines & neighbors only)
   document.addEventListener("mouseover", (event) => {
     const node = closest(event.target, "[data-atlas-entity]");
     if (!node) return;
@@ -1803,29 +1800,20 @@ const ATLAS_SCRIPT = `
     if (state.hoveredEntity === name) return;
     state.hoveredEntity = name;
     applyHoverAndCanvasHighlight();
-    applyLeftPane();
-    applyRightPane();
   });
   document.addEventListener("mouseout", (event) => {
     const node = closest(event.target, "[data-atlas-entity]");
-    const dock = closest(event.target, "[data-atlas-hover-dock]");
-    if (!node && !dock) return;
+    if (!node) return;
     const relatedNode = closest(event.relatedTarget, "[data-atlas-entity]");
-    const relatedDock = closest(event.relatedTarget, "[data-atlas-hover-dock]");
-    if ((node && relatedNode === node) || relatedDock) return;
-    if (dock && relatedNode) return;
+    if (relatedNode === node) return;
     state.hoveredEntity = null;
     applyHoverAndCanvasHighlight();
-    applyLeftPane();
-    applyRightPane();
   });
   document.addEventListener("focusin", (event) => {
     const node = closest(event.target, "[data-atlas-entity]");
     if (!node) return;
     state.hoveredEntity = node.getAttribute("data-atlas-entity");
     applyHoverAndCanvasHighlight();
-    applyLeftPane();
-    applyRightPane();
   });
 
   // Search & filter inputs
@@ -1855,12 +1843,13 @@ const ATLAS_SCRIPT = `
         return;
       }
       const docId = erNode.getAttribute("data-atlas-doc");
-      if (docId) selectDoc(docId, { entity: entityName });
+      const narrow = typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth <= 1040;
+      if (docId) selectDoc(docId, { entity: entityName, ...(narrow ? { tab: "er" } : {}) });
       return;
     }
     const indexBtn = closest(event.target, "[data-cm-select]");
     if (indexBtn) {
-      selectDoc(indexBtn.getAttribute("data-cm-select"));
+      selectDoc(indexBtn.getAttribute("data-cm-select"), { tab: "spec" });
       return;
     }
     const drawerToggle = closest(event.target, "[data-atlas-toggle-drawer]");

@@ -188,11 +188,12 @@ describe("Context Atlas viewer page", () => {
     const outsideScripts = html.replace(/<script(?: [^>]*)?>[\s\S]*?<\/script>/g, "");
 
     expect(outsideScripts).toContain("dynamic-er");
-    expect(outsideScripts).toContain("テーブルに hover で詳細表示・クリックで右パネルに固定");
+    expect(outsideScripts).toContain("hover で関連線を強調・クリックで詳細を表示");
     expect(outsideScripts).toContain("+ 仕様を追加");
     expect(outsideScripts).toContain('data-atlas-mode="context"');
     expect(outsideScripts).toContain('data-atlas-mode="logical"');
     expect(outsideScripts).toContain('data-atlas-mode="physical"');
+    expect(outsideScripts).toContain('data-atlas-tab="er"');
     expect(outsideScripts).toContain('data-atlas-tab="spec"');
     expect(outsideScripts).toContain('data-atlas-tab="backlinks"');
     expect(outsideScripts).toContain('data-atlas-tab="diagnostics"');
@@ -234,9 +235,11 @@ describe("Context Atlas viewer page", () => {
     const rawView = new FakeElement("pre", { "data-atlas-raw-view": "" });
     const rawCode = new FakeElement("code");
     rawView.append(rawCode);
+    const tabEr = new FakeElement("button", { "data-atlas-tab": "er" });
     const tabSpec = new FakeElement("button", { "data-atlas-tab": "spec" });
     const tabBacklinks = new FakeElement("button", { "data-atlas-tab": "backlinks" });
     const tabDiagnostics = new FakeElement("button", { "data-atlas-tab": "diagnostics" });
+    const panelEr = new FakeElement("div", { "data-atlas-panel": "er", "data-atlas-er-detail": "" });
     const panelSpec = new FakeElement("div", { "data-atlas-panel": "spec" });
     const panelBacklinks = new FakeElement("div", { "data-atlas-panel": "backlinks", "data-atlas-backlinks-list": "" });
     const panelDiagnostics = new FakeElement("div", { "data-atlas-panel": "diagnostics", "data-atlas-diagnostics-list": "" });
@@ -292,11 +295,13 @@ describe("Context Atlas viewer page", () => {
       unpinBtn,
       focusBtn,
       footerMap,
+      tabEr,
       tabSpec,
       tabBacklinks,
       tabDiagnostics,
       blCount,
       diagCount,
+      panelEr,
       panelSpec,
       panelBacklinks,
       panelDiagnostics,
@@ -361,32 +366,39 @@ describe("Context Atlas viewer page", () => {
     expect(articleOrder.hidden).toBe(false);
     expect(articleCustomer.hidden).toBe(true);
 
-    // 1. Hovering Customer highlights Customer + Order + edge, dims AuditEvent, populates hover dock, and live-previews Customer doc!
+    // 1. Hovering Customer highlights Customer + Order + edge and dims AuditEvent WITHOUT overwriting the selected detail dock or doc panel.
     fakeDocument.dispatchEvent({ type: "mouseover", target: nodeCustomer });
     expect(nodeCustomer.getAttribute("class")).toContain("is-hovered");
     expect(nodeOrder.getAttribute("class")).toContain("is-neighbor");
     expect(nodeAudit.getAttribute("class")).toContain("is-dimmed");
     expect(edgeOrderCustomer.getAttribute("class")).toContain("is-highlighted");
-    expect(dock.getAttribute("data-atlas-dock-entity")).toBe("Customer");
-    expect(dock.innerHTML).toContain("ホバー中");
-    expect(dock.innerHTML).toContain("belongs_to");
-    expect(detailTitle.textContent).toBe("顧客仕様");
-    expect(pinBadge.hidden).toBe(false);
-    expect(pinBadge.textContent).toBe("プレビュー中");
+    expect(dock.getAttribute("data-atlas-dock-entity")).toBe("Order");
+    expect(detailTitle.textContent).toBe("注文仕様");
 
-    // 2. Mouseout restores order-spec and clears hover dimming.
+    // 2. Mouseout clears hover dimming while preserving the selected Order details.
     fakeDocument.dispatchEvent({ type: "mouseout", target: nodeCustomer, relatedTarget: null });
     expect(nodeAudit.getAttribute("class")).not.toContain("is-dimmed");
     expect(detailTitle.textContent).toBe("注文仕様");
 
-    // 3. Hovering Order renders escaped XSS payload safely in hover dock.
-    fakeDocument.dispatchEvent({ type: "mouseover", target: nodeOrder });
+    // 3. Clicking Customer shows Customer details in both dock and ER tab panel, and switches spec doc.
+    fakeDocument.dispatchEvent({ type: "click", target: nodeCustomer });
+    expect(dock.getAttribute("data-atlas-dock-entity")).toBe("Customer");
+    expect(panelEr.getAttribute("data-atlas-dock-entity")).toBe("Customer");
+    expect(dock.innerHTML).toContain("belongs_to");
+    expect(detailTitle.textContent).toBe("顧客仕様");
+    expect(pinBadge.hidden).toBe(false);
+    expect(pinBadge.textContent).toBe("選択中");
+
+    // 4. Clicking Order renders escaped XSS payload safely in dock and ER panel.
+    fakeDocument.dispatchEvent({ type: "click", target: nodeOrder });
     expect(dock.innerHTML).toContain("&lt;img src=x onerror=alert(1)&gt;");
     expect(dock.innerHTML).not.toContain("<img src=x");
+    expect(panelEr.innerHTML).toContain("&lt;img src=x onerror=alert(1)&gt;");
 
-    // 4. Mode switch to physical updates dock columns to physical schema & syncs URL.
+    // 5. Mode switch to physical updates dock & ER panel columns to physical schema & syncs URL.
     fakeDocument.dispatchEvent({ type: "click", target: modePhysical });
     expect(dock.innerHTML).toContain("<th>物理型</th>");
+    expect(panelEr.innerHTML).toContain("<th>物理型</th>");
     expect(dock.innerHTML).toContain("NOT NULL");
     expect(dock.innerHTML).toContain("Customer.customer_id");
     expect(currentUrl).toContain("mode=physical");
@@ -398,20 +410,21 @@ describe("Context Atlas viewer page", () => {
     expect(nodeOrder.innerHTML).toContain("注文");
     expect(currentUrl).toContain("mode=logical");
 
-    // 5. Clicking AuditEvent pins selection and updates URL; hovering Order afterwards does NOT override pinned right-pane doc!
+    // 6. Clicking AuditEvent selects AuditEvent and updates URL; hovering Order afterwards highlights lines only and keeps AuditEvent selected.
     fakeDocument.dispatchEvent({ type: "click", target: nodeAudit });
     expect(detailTitle.textContent).toBe("監査ストリーム");
-    expect(pinBadge.textContent).toBe("固定中");
+    expect(pinBadge.textContent).toBe("選択中");
     expect(currentUrl).toContain("doc=audit-stream");
     expect(currentUrl).toContain("entity=AuditEvent");
 
     fakeDocument.dispatchEvent({ type: "mouseover", target: nodeOrder });
-    expect(dock.getAttribute("data-atlas-dock-entity")).toBe("Order");
+    expect(nodeOrder.getAttribute("class")).toContain("is-hovered");
+    expect(dock.getAttribute("data-atlas-dock-entity")).toBe("AuditEvent");
     expect(detailTitle.textContent).toBe("監査ストリーム");
 
-    // 6. Unpinning restores hover live-preview.
+    // 7. Unpinning clears pinned badge cleanly.
     fakeDocument.dispatchEvent({ type: "click", target: unpinBtn });
-    expect(detailTitle.textContent).toBe("注文仕様");
+    expect(pinBadge.hidden).toBe(true);
 
     // 7. Clicking wiki link switches to customer-spec and backlinks tab shows order-spec backlinks.
     let prevented = false;

@@ -321,7 +321,7 @@ function parseViewMode(raw: string | null): AtlasViewMode {
 }
 
 function parseDetailTab(raw: string | null): AtlasDetailTab {
-  return raw === "backlinks" || raw === "diagnostics" ? raw : "spec";
+  return raw === "er" || raw === "backlinks" || raw === "diagnostics" ? raw : "spec";
 }
 
 function queryInput(params: URLSearchParams): Record<string, unknown> {
