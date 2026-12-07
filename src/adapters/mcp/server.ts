@@ -1,13 +1,14 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
 import type { ContextService } from "../../app/context-service.js";
 import {
-  DocumentIdSchema,
+  DocumentIdInputSchema,
   DocumentQueryInputSchema,
   RenderViewInputSchema,
   UpsertDocumentInputSchema,
+  toDocumentQuery,
+  toRenderViewRequest,
 } from "../../contracts/schemas.js";
 import type { Result } from "../../domain/types.js";
 
@@ -21,8 +22,6 @@ const INSTRUCTIONS = [
   "To show documents in T3 Code, call context_render_t3_view and pass its `html` to html_preview, then html_render with its `title`.",
 ].join(" ");
 
-const DocumentIdInputSchema = z.strictObject({ id: DocumentIdSchema });
-
 export function createMcpServer(service: ContextService): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
 
@@ -35,7 +34,7 @@ export function createMcpServer(service: ContextService): McpServer {
       inputSchema: DocumentQueryInputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (input) => toToolResult(await service.listDocuments(input)),
+    async (input) => toToolResult(await service.listDocuments(toDocumentQuery(input))),
   );
 
   server.registerTool(
@@ -83,7 +82,7 @@ export function createMcpServer(service: ContextService): McpServer {
       inputSchema: RenderViewInputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (input) => toToolResult(await service.renderT3View(input)),
+    async (input) => toToolResult(await service.renderT3View(toRenderViewRequest(input))),
   );
 
   return server;

@@ -25,6 +25,8 @@ import {
   validationError,
 } from "../domain/types.js";
 
+export type { DocumentId, DocumentQuery } from "../domain/types.js";
+
 export const QUERY_MAX_LENGTH = 500;
 export const LIMIT_MAX = 500;
 
@@ -41,6 +43,9 @@ export const DocumentIdSchema = z
     return z.NEVER;
   })
   .describe("Document id in lowercase kebab-case, e.g. 'architecture-overview'.");
+
+export const DocumentIdInputSchema = z.strictObject({ id: DocumentIdSchema });
+export type DocumentIdInput = z.output<typeof DocumentIdInputSchema>;
 
 export const TagSchema = z
   .string()
@@ -83,6 +88,7 @@ export const UpsertDocumentInputSchema = z.strictObject({
   ),
 });
 export type UpsertDocumentInput = z.output<typeof UpsertDocumentInputSchema>;
+export type UpsertDocumentCommand = UpsertDocumentInput;
 
 const queryFields = {
   query: z.string().max(QUERY_MAX_LENGTH).optional().describe("Free-text search over id, title, tags, summary and body."),
@@ -102,6 +108,11 @@ export const RenderViewInputSchema = z.strictObject({
 });
 export type RenderViewInput = z.output<typeof RenderViewInputSchema>;
 
+export interface RenderViewRequest extends DocumentQuery {
+  readonly selectedId?: DocumentId;
+  readonly title?: string;
+}
+
 export function parseDocumentId(input: unknown): Result<DocumentId> {
   return parseWith(DocumentIdSchema, input, "Invalid document id.");
 }
@@ -110,7 +121,7 @@ export function parseTag(input: unknown): Result<Tag> {
   return parseWith(TagSchema, input, "Invalid tag.");
 }
 
-export function parseUpsertDocumentInput(input: unknown): Result<UpsertDocumentInput> {
+export function parseUpsertDocumentInput(input: unknown): Result<UpsertDocumentCommand> {
   return parseWith(UpsertDocumentInputSchema, input, "Invalid document input.");
 }
 
@@ -119,8 +130,9 @@ export function parseDocumentQueryInput(input: unknown): Result<DocumentQuery> {
   return parsed.ok ? ok(toDocumentQuery(parsed.value)) : parsed;
 }
 
-export function parseRenderViewInput(input: unknown): Result<RenderViewInput> {
-  return parseWith(RenderViewInputSchema, input ?? {}, "Invalid view input.");
+export function parseRenderViewInput(input: unknown): Result<RenderViewRequest> {
+  const parsed = parseWith(RenderViewInputSchema, input ?? {}, "Invalid view input.");
+  return parsed.ok ? ok(toRenderViewRequest(parsed.value)) : parsed;
 }
 
 export function toDocumentQuery(input: DocumentQueryInput): DocumentQuery {
@@ -131,6 +143,14 @@ export function toDocumentQuery(input: DocumentQueryInput): DocumentQuery {
     ...(input.status !== undefined ? { status: input.status } : {}),
     ...(input.tags !== undefined && input.tags.length > 0 ? { tags: input.tags } : {}),
     ...(input.limit !== undefined ? { limit: input.limit } : {}),
+  };
+}
+
+export function toRenderViewRequest(input: RenderViewInput): RenderViewRequest {
+  return {
+    ...toDocumentQuery(input),
+    ...(input.selectedId !== undefined ? { selectedId: input.selectedId } : {}),
+    ...(input.title !== undefined ? { title: input.title } : {}),
   };
 }
 

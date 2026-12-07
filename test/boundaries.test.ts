@@ -83,6 +83,22 @@ describe("check-boundaries", () => {
       },
       'adapter "http" must not import adapter "fs"',
     ],
+    [
+      "http adapter bypassing app to import domain markdown renderer",
+      {
+        "adapters/http/h.ts": 'import { m } from "../../domain/markdown.js";\nexport { m };\n',
+        "domain/markdown.ts": "export const m = 1;\n",
+      },
+      'adapter "http" must go through app instead of importing domain/markdown.ts directly',
+    ],
+    [
+      "http adapter bypassing app to import domain t3-html-renderer",
+      {
+        "adapters/http/h.ts": 'import { r } from "../../domain/t3-html-renderer.js";\nexport { r };\n',
+        "domain/t3-html-renderer.ts": "export const r = 1;\n",
+      },
+      'adapter "http" must go through app instead of importing domain/t3-html-renderer.ts directly',
+    ],
     ["unresolvable relative import", { "domain/a.ts": 'import "./missing.js";\n' }, "cannot resolve relative import"],
     ["file outside the layers", { "misc/x.ts": "export {};\n" }, "outside the known layers"],
   ])("fails on %s", (_name, files, message) => {

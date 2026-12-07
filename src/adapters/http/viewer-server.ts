@@ -4,9 +4,7 @@ import { type IncomingMessage, type Server, type ServerResponse, createServer } 
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { ContextService } from "../../app/context-service.js";
-import { LIMIT_MAX } from "../../contracts/schemas.js";
-import { extractToc, renderMarkdownToSafeHtml } from "../../domain/markdown.js";
-import { renderT3DocumentsFragment } from "../../domain/t3-html-renderer.js";
+import { LIMIT_MAX, parseDocumentId, parseDocumentQueryInput } from "../../contracts/schemas.js";
 import type { DomainError, Result } from "../../domain/types.js";
 import { renderViewerPage } from "./viewer-page.js";
 
@@ -73,13 +71,11 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
 
   const routes = async (request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> => {
     if (url.pathname === "/") {
-      const view = await service.buildT3View({ limit: LIMIT_MAX, title });
-      const fragment = renderT3DocumentsFragment(view.ok ? view.value : { title, documents: [], warnings: [] });
+      const view = await service.renderT3Fragment({ limit: LIMIT_MAX, title });
       const page = renderViewerPage({
         title,
         docsDir,
-        fragment,
-        ...(view.ok ? { warnings: view.value.warnings } : { error: view.error }),
+        ...(view.ok ? { fragment: view.value.fragment, warnings: view.value.warnings } : { error: view.error }),
       });
       send(response, view.ok ? 200 : STATUS_BY_KIND[view.error.kind], "text/html; charset=utf-8", page, {
         "content-security-policy": PAGE_CSP,
@@ -103,32 +99,21 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       return;
     }
     if (url.pathname === "/api/documents") {
-      sendResult(response, await service.listDocuments(queryInput(url.searchParams)));
+      const query = parseDocumentQueryInput(queryInput(url.searchParams));
+      sendResult(response, query.ok ? await service.listDocuments(query.value) : query);
       return;
     }
     const match = /^\/api\/documents\/([^/]+)$/.exec(url.pathname);
     if (match !== null) {
-      let id: string;
+      let rawId: string;
       try {
-        id = decodeURIComponent(match[1] ?? "");
+        rawId = decodeURIComponent(match[1] ?? "");
       } catch {
         sendJson(response, 400, { error: { kind: "validation_error", message: "Malformed document id.", issues: [] } });
         return;
       }
-      const document = await service.getDocument(id);
-      sendResult(
-        response,
-        document.ok
-          ? {
-              ok: true,
-              value: {
-                document: document.value,
-                html: renderMarkdownToSafeHtml(document.value.body),
-                toc: extractToc(document.value.body),
-              },
-            }
-          : document,
-      );
+      const parsedId = parseDocumentId(rawId);
+      sendResult(response, parsedId.ok ? await service.getDocumentView(parsedId.value) : parsedId);
       return;
     }
     if (url.pathname === "/favicon.ico") {

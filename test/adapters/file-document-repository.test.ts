@@ -145,7 +145,7 @@ describe("FileDocumentRepository", () => {
     const file = path.join(root, "hand-edited.md");
     writeFileSync(file, "---\nid: hand-edited\ntitle: Broken\n---\nimportant notes");
 
-    const result = await service.upsertDocument({ id: "hand-edited", title: "Overwrite" });
+    const result = await service.upsertDocument({ id: documentId("hand-edited"), title: "Overwrite" });
 
     expect(result).toMatchObject({ ok: false, error: { kind: "validation_error" } });
     expect(readFileSync(file, "utf8")).toBe("---\nid: hand-edited\ntitle: Broken\n---\nimportant notes");

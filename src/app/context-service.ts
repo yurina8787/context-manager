@@ -1,24 +1,22 @@
-import {
-  parseDocumentId,
-  parseDocumentQueryInput,
-  parseRenderViewInput,
-  parseUpsertDocumentInput,
-  toDocumentQuery,
-} from "../contracts/schemas.js";
+import type { RenderViewRequest, UpsertDocumentCommand } from "../contracts/schemas.js";
+import { extractToc, renderMarkdownToSafeHtml } from "../domain/markdown.js";
 import type { Clock, DocumentRepository } from "../domain/ports.js";
 import { type DocumentFacets, countFacets, searchDocuments } from "../domain/search.js";
 import {
   type T3DocumentsView,
   T3_HTML_MAX_LENGTH,
+  renderT3DocumentsFragment,
   renderT3DocumentsHtml,
   resolveSelectedId,
 } from "../domain/t3-html-renderer.js";
 import {
   type ContextDocument,
   type DocumentId,
+  type DocumentQuery,
   type DocumentSummary,
   type DocumentWarning,
   type Result,
+  type TocEntry,
   conflict,
   err,
   notFound,
@@ -45,6 +43,12 @@ export interface DocumentListing {
   readonly warnings: readonly DocumentWarning[];
 }
 
+export interface RenderedDocumentView {
+  readonly document: ContextDocument;
+  readonly html: string;
+  readonly toc: readonly TocEntry[];
+}
+
 export type UpsertChange = "created" | "updated" | "unchanged";
 
 export interface UpsertOutcome {
@@ -55,6 +59,14 @@ export interface UpsertOutcome {
 export interface RenderedT3View {
   readonly title: string;
   readonly html: string;
+  readonly documentCount: number;
+  readonly selectedId: DocumentId | null;
+  readonly warnings: readonly DocumentWarning[];
+}
+
+export interface RenderedT3Fragment {
+  readonly title: string;
+  readonly fragment: string;
   readonly documentCount: number;
   readonly selectedId: DocumentId | null;
   readonly warnings: readonly DocumentWarning[];
@@ -72,16 +84,12 @@ export class ContextService {
     this.#clock = clock;
   }
 
-  async listDocuments(input?: unknown): Promise<Result<DocumentListing>> {
-    const query = parseDocumentQueryInput(input);
-    if (!query.ok) {
-      return query;
-    }
+  async listDocuments(query: DocumentQuery = {}): Promise<Result<DocumentListing>> {
     const listed = await this.#repository.list();
     if (!listed.ok) {
       return listed;
     }
-    const result = searchDocuments(listed.value.documents, query.value);
+    const result = searchDocuments(listed.value.documents, query);
     return ok({
       items: result.hits.map((hit) => ({ ...toSummary(hit.document), score: hit.score })),
       total: result.total,
@@ -90,21 +98,28 @@ export class ContextService {
     });
   }
 
-  async getDocument(id: unknown): Promise<Result<ContextDocument>> {
-    const parsed = parseDocumentId(id);
-    return parsed.ok ? this.#repository.getById(parsed.value) : parsed;
+  async getDocument(id: DocumentId): Promise<Result<ContextDocument>> {
+    return this.#repository.getById(id);
+  }
+
+  async getDocumentView(id: DocumentId): Promise<Result<RenderedDocumentView>> {
+    const document = await this.#repository.getById(id);
+    if (!document.ok) {
+      return document;
+    }
+    return ok({
+      document: document.value,
+      html: renderMarkdownToSafeHtml(document.value.body),
+      toc: extractToc(document.value.body),
+    });
   }
 
   /**
    * Creates the document, or merges the given fields into the stored one.
    * Omitted fields keep their stored value; re-sending identical content is a no-op that leaves `updatedAt` untouched.
    */
-  async upsertDocument(input: unknown): Promise<Result<UpsertOutcome>> {
-    const parsed = parseUpsertDocumentInput(input);
-    if (!parsed.ok) {
-      return parsed;
-    }
-    const { id, expectedUpdatedAt, ...fields } = parsed.value;
+  async upsertDocument(command: UpsertDocumentCommand): Promise<Result<UpsertOutcome>> {
+    const { id, expectedUpdatedAt, ...fields } = command;
     const existing = await this.#repository.getById(id);
     if (!existing.ok && existing.error.kind !== "not_found") {
       return existing;
@@ -162,29 +177,23 @@ export class ContextService {
     return updated.ok ? ok({ change: "updated", document: updated.value }) : updated;
   }
 
-  async deleteDocument(id: unknown): Promise<Result<{ readonly id: DocumentId }>> {
-    const parsed = parseDocumentId(id);
-    if (!parsed.ok) {
-      return parsed;
-    }
-    const deleted = await this.#repository.delete(parsed.value);
+  async deleteDocument(id: DocumentId): Promise<Result<{ readonly id: DocumentId }>> {
+    const deleted = await this.#repository.delete(id);
     return deleted.ok ? ok({ id: deleted.value }) : deleted;
   }
 
   /** Selects the documents for a T3 view; `selectedId` is always included when it exists, even if filtered out. */
-  async buildT3View(input?: unknown): Promise<Result<T3DocumentsView>> {
-    const parsed = parseRenderViewInput(input);
-    if (!parsed.ok) {
-      return parsed;
-    }
+  async buildT3View(request: RenderViewRequest = {}): Promise<Result<T3DocumentsView>> {
     const all = await this.#repository.list();
     if (!all.ok) {
       return all;
     }
     const { documents: allDocuments, warnings } = all.value;
-    const { selectedId, title = DEFAULT_VIEW_TITLE } = parsed.value;
-    const query = toDocumentQuery({ ...parsed.value, limit: parsed.value.limit ?? DEFAULT_VIEW_LIMIT });
-    const documents = searchDocuments(allDocuments, query).hits.map((hit) => hit.document);
+    const { selectedId, title = DEFAULT_VIEW_TITLE, ...query } = request;
+    const documents = searchDocuments(allDocuments, {
+      ...query,
+      limit: query.limit ?? DEFAULT_VIEW_LIMIT,
+    }).hits.map((hit) => hit.document);
     if (selectedId === undefined) {
       return ok({ title, documents, warnings });
     }
@@ -197,8 +206,8 @@ export class ContextService {
       : ok({ title, documents: [selected, ...documents], selectedId, warnings });
   }
 
-  async renderT3View(input?: unknown): Promise<Result<RenderedT3View>> {
-    const view = await this.buildT3View(input);
+  async renderT3View(request?: RenderViewRequest): Promise<Result<RenderedT3View>> {
+    const view = await this.buildT3View(request);
     if (!view.ok) {
       return view;
     }
@@ -214,6 +223,20 @@ export class ContextService {
     return ok({
       title: view.value.title,
       html,
+      documentCount: view.value.documents.length,
+      selectedId: resolveSelectedId(view.value) ?? null,
+      warnings: view.value.warnings,
+    });
+  }
+
+  async renderT3Fragment(request?: RenderViewRequest): Promise<Result<RenderedT3Fragment>> {
+    const view = await this.buildT3View(request);
+    if (!view.ok) {
+      return view;
+    }
+    return ok({
+      title: view.value.title,
+      fragment: renderT3DocumentsFragment(view.value),
       documentCount: view.value.documents.length,
       selectedId: resolveSelectedId(view.value) ?? null,
       warnings: view.value.warnings,

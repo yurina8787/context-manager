@@ -71,6 +71,11 @@ const RULES = {
   adapters: { builtin: true, packages: "*", layers: ["domain", "contracts", "app", "adapters"] },
 };
 
+const ADAPTER_FORBIDDEN_DOMAIN = {
+  http: new Set(["markdown.ts", "t3-html-renderer.ts", "search.ts"]),
+  mcp: new Set(["markdown.ts", "t3-html-renderer.ts", "search.ts"]),
+};
+
 function check() {
   if (!existsSync(srcDir)) {
     return { violations: [`Source directory not found: ${srcDir}`], files: 0, edges: 0 };
@@ -119,6 +124,12 @@ function check() {
         target.adapter !== adapter
       ) {
         violations.push(`${where}: adapter "${adapter}" must not import adapter "${target.adapter}" (only cli composes adapters)`);
+      } else if (layer === "adapters" && target.layer === "domain") {
+        const forbidden = ADAPTER_FORBIDDEN_DOMAIN[adapter];
+        const targetFile = path.basename(resolved.target);
+        if (forbidden?.has(targetFile)) {
+          violations.push(`${where}: adapter "${adapter}" must go through app instead of importing domain/${targetFile} directly`);
+        }
       }
     }
   }

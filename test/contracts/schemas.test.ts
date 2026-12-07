@@ -5,7 +5,9 @@ import {
   parseRenderViewInput,
   parseTag,
   parseUpsertDocumentInput,
+  toRenderViewRequest,
 } from "../../src/contracts/schemas.js";
+import { documentId, tag } from "../support/documents.js";
 
 function issuePaths(result: { ok: boolean; error?: unknown }): string[] {
   if (result.ok) {
@@ -113,10 +115,14 @@ describe("parseDocumentQueryInput", () => {
 });
 
 describe("parseRenderViewInput", () => {
-  it("accepts query fields plus selectedId and title", () => {
-    expect(parseRenderViewInput({ selectedId: "setup-guide", title: " Docs ", query: "x" })).toEqual({
+  it("maps query fields plus selectedId and title into a RenderViewRequest", () => {
+    expect(parseRenderViewInput({ selectedId: "setup-guide", title: " Docs ", query: " x " })).toEqual({
       ok: true,
-      value: { selectedId: "setup-guide", title: "Docs", query: "x" },
+      value: { selectedId: "setup-guide", title: "Docs", text: "x" },
+    });
+    expect(toRenderViewRequest({ query: "   ", tags: [tag("mcp")], selectedId: documentId("a") })).toEqual({
+      tags: ["mcp"],
+      selectedId: "a",
     });
   });
 

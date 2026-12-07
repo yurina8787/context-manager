@@ -262,8 +262,14 @@ const T3_DOCUMENTS_CSS = `
 
 const CONTROLLER_SCRIPT = `
 (() => {
-  const state = { q: "", category: "", status: "", selected: null };
-  const root = () => document.querySelector("[data-cm-root]");
+  const host = typeof window !== "undefined" ? window : globalThis;
+  if (host.__cmControllerBound) {
+    if (typeof host.__cmApply === "function") host.__cmApply();
+    return;
+  }
+  host.__cmControllerBound = true;
+  const states = [];
+  const roots = () => Array.from(document.querySelectorAll("[data-cm-root]"));
   const readData = (el) => {
     const node = el.querySelector("script[data-cm-data]");
     try { return JSON.parse((node && node.textContent) || "[]"); } catch { return []; }
@@ -278,9 +284,19 @@ const CONTROLLER_SCRIPT = `
       history.replaceState(history.state, "", url.href);
     } catch {}
   };
-  const apply = () => {
-    const el = root();
-    if (!el) return;
+  const stateFor = (el, index) => {
+    if (!states[index]) {
+      states[index] = {
+        q: "",
+        category: "",
+        status: "",
+        selected: (index === 0 ? readUrlDoc() : null) || el.getAttribute("data-cm-selected") || null,
+      };
+    }
+    return states[index];
+  };
+  const applyRoot = (el, index) => {
+    const state = stateFor(el, index);
     const docs = readData(el);
     const terms = state.q.toLowerCase().split(/\\s+/).filter(Boolean);
     const visible = docs.filter((doc) =>
@@ -308,29 +324,47 @@ const CONTROLLER_SCRIPT = `
       if (node.value !== value) node.value = value;
     });
   };
+  const applyAll = () => {
+    roots().forEach((el, index) => applyRoot(el, index));
+  };
+  const findRoot = (target) => {
+    const el = target && typeof target.closest === "function" ? target.closest("[data-cm-root]") : null;
+    if (!el) return null;
+    const index = roots().indexOf(el);
+    return index === -1 ? null : { el, index };
+  };
   document.addEventListener("input", (event) => {
     const target = event.target;
-    if (target instanceof HTMLInputElement && target.matches("[data-cm-search]")) {
-      state.q = target.value;
-      apply();
+    if (target && typeof target.matches === "function" && target.matches("[data-cm-search]")) {
+      const found = findRoot(target);
+      if (!found) return;
+      stateFor(found.el, found.index).q = target.value;
+      applyRoot(found.el, found.index);
     }
   });
   document.addEventListener("change", (event) => {
     const target = event.target;
-    if (target instanceof HTMLSelectElement && target.matches("[data-cm-filter]")) {
+    if (target && typeof target.matches === "function" && target.matches("[data-cm-filter]")) {
+      const found = findRoot(target);
+      if (!found) return;
+      const state = stateFor(found.el, found.index);
       if (target.getAttribute("data-cm-filter") === "status") state.status = target.value;
       else state.category = target.value;
-      apply();
+      applyRoot(found.el, found.index);
     }
   });
   document.addEventListener("click", (event) => {
-    const target = event.target instanceof Element ? event.target : null;
+    const raw = event.target;
+    const target = raw && typeof raw.closest === "function" ? raw : raw && raw.parentElement ? raw.parentElement : null;
     if (!target) return;
     const item = target.closest("[data-cm-select]");
     if (item) {
+      const found = findRoot(item);
+      if (!found) return;
+      const state = stateFor(found.el, found.index);
       state.selected = item.getAttribute("data-cm-select");
-      apply();
-      writeUrlDoc(state.selected);
+      applyRoot(found.el, found.index);
+      if (found.index === 0 && state.selected) writeUrlDoc(state.selected);
       return;
     }
     const link = target.closest("a[data-cm-toc]");
@@ -342,9 +376,8 @@ const CONTROLLER_SCRIPT = `
       }
     }
   });
-  document.addEventListener("cm:refresh", apply);
-  const initial = root();
-  state.selected = readUrlDoc() || (initial && initial.getAttribute("data-cm-selected")) || null;
-  apply();
+  document.addEventListener("cm:refresh", applyAll);
+  host.__cmApply = applyAll;
+  applyAll();
 })();
 `.trim();

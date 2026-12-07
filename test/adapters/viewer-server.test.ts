@@ -6,6 +6,7 @@ import { FileDocumentRepository } from "../../src/adapters/fs/file-document-repo
 import { type ViewerServer, createViewerServer } from "../../src/adapters/http/viewer-server.js";
 import { ContextService } from "../../src/app/context-service.js";
 import { FakeClock } from "../support/clock.js";
+import { documentId, tag } from "../support/documents.js";
 import { makeTempDir } from "../support/temp-dir.js";
 
 const servers: ViewerServer[] = [];
@@ -22,11 +23,11 @@ async function start() {
   const docsDir = path.join(makeTempDir(), "docs");
   const service = new ContextService({ repository: new FileDocumentRepository(docsDir), clock: new FakeClock() });
   await service.upsertDocument({
-    id: "architecture-overview",
+    id: documentId("architecture-overview"),
     title: "Architecture overview",
     summary: "Layers and adapters.",
     category: "architecture",
-    tags: ["layers"],
+    tags: [tag("layers")],
     body: "## Domain\n\nPure code.\n\n## Adapters\n\nThin shells.",
   });
   const viewer = createViewerServer({ service, docsDir });
@@ -155,7 +156,11 @@ describe("viewer server", () => {
 
   it("escapes hostile document content in the page", async () => {
     const { url, service } = await start();
-    await service.upsertDocument({ id: "hostile", title: "<img src=x onerror=alert(1)>", body: "<script>alert(1)</script>" });
+    await service.upsertDocument({
+      id: documentId("hostile"),
+      title: "<img src=x onerror=alert(1)>",
+      body: "<script>alert(1)</script>",
+    });
 
     const html = await (await fetch(url)).text();
 
@@ -171,7 +176,7 @@ describe("viewer server", () => {
     expect(events.response.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
     expect(await events.next("ready")).toContain('data: {"version":0,"watching":true}');
 
-    await service.upsertDocument({ id: "fresh-doc", title: "Fresh doc" });
+    await service.upsertDocument({ id: documentId("fresh-doc"), title: "Fresh doc" });
 
     expect(await events.next("change")).toMatch(/data: \{"version":\d+\}/);
     expect(await (await fetch(url)).text()).toContain("Fresh doc");
@@ -189,7 +194,7 @@ describe("viewer server", () => {
     aborts[0]?.abort();
     await new Promise((resolve) => setTimeout(resolve, 30));
 
-    await service.upsertDocument({ id: "after-drop", title: "After drop" });
+    await service.upsertDocument({ id: documentId("after-drop"), title: "After drop" });
     expect(await active.next("change")).toMatch(/data: \{"version":\d+\}/);
   });
 

@@ -5,7 +5,7 @@ import { ContextService } from "../../src/app/context-service.js";
 import type { DocumentRepository } from "../../src/domain/ports.js";
 import type { DocumentId, DomainErrorKind, Result } from "../../src/domain/types.js";
 import { FakeClock } from "../support/clock.js";
-import { makeDocument } from "../support/documents.js";
+import { documentId, makeDocument, tag } from "../support/documents.js";
 import { makeTempDir } from "../support/temp-dir.js";
 
 const adapters: ReadonlyArray<[string, () => DocumentRepository]> = [
@@ -86,7 +86,7 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
   it("creates with defaults and timestamps from the clock", async () => {
     const service = setup();
 
-    const outcome = value(await service.upsertDocument({ id: "new-doc", title: "New doc" }));
+    const outcome = value(await service.upsertDocument({ id: documentId("new-doc"), title: "New doc" }));
 
     expect(outcome).toEqual({
       change: "created",
@@ -102,12 +102,12 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
         updatedAt: "2026-01-01T00:00:01.000Z",
       },
     });
-    expect(value(await service.getDocument("new-doc"))).toEqual(outcome.document);
+    expect(value(await service.getDocument(documentId("new-doc")))).toEqual(outcome.document);
   });
 
   it("is idempotent: identical upserts change nothing, real changes keep createdAt and bump updatedAt", async () => {
     const service = setup();
-    const input = { id: "idem", title: "Idempotent", tags: ["a"], body: "Body" };
+    const input = { id: documentId("idem"), title: "Idempotent", tags: [tag("a")], body: "Body" };
 
     const created = value(await service.upsertDocument(input));
     const repeated = value(await service.upsertDocument(input));
@@ -118,21 +118,21 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
     expect(updated.change).toBe("updated");
     expect(updated.document.createdAt).toBe(created.document.createdAt);
     expect(updated.document.updatedAt).toBe("2026-01-01T00:00:02.000Z");
-    expect(value(await service.getDocument("idem")).body).toBe("Changed");
+    expect(value(await service.getDocument(documentId("idem"))).body).toBe("Changed");
   });
 
   it("merges partial updates into the stored document", async () => {
     const service = setup();
     await service.upsertDocument({
-      id: "partial",
+      id: documentId("partial"),
       title: "Partial",
       summary: "Keep me",
       category: "guide",
-      tags: ["keep"],
+      tags: [tag("keep")],
       body: "Keep body",
     });
 
-    const outcome = value(await service.upsertDocument({ id: "partial", status: "archived" }));
+    const outcome = value(await service.upsertDocument({ id: documentId("partial"), status: "archived" }));
 
     expect(outcome.document).toMatchObject({
       title: "Partial",
@@ -145,7 +145,7 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
   });
 
   it("requires a title only when creating", async () => {
-    const result = await setup().upsertDocument({ id: "untitled" });
+    const result = await setup().upsertDocument({ id: documentId("untitled") });
 
     expect(result).toMatchObject({
       ok: false,
@@ -155,30 +155,38 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
 
   it("guards updates with expectedUpdatedAt", async () => {
     const service = setup();
-    const created = value(await service.upsertDocument({ id: "guarded", title: "v1" }));
+    const created = value(await service.upsertDocument({ id: documentId("guarded"), title: "v1" }));
 
-    const stale = await service.upsertDocument({ id: "guarded", title: "v2", expectedUpdatedAt: "2025-01-01T00:00:00.000Z" });
+    const stale = await service.upsertDocument({
+      id: documentId("guarded"),
+      title: "v2",
+      expectedUpdatedAt: "2025-01-01T00:00:00.000Z",
+    });
     const fresh = await service.upsertDocument({
-      id: "guarded",
+      id: documentId("guarded"),
       title: "v2",
       expectedUpdatedAt: created.document.updatedAt,
     });
-    const missing = await service.upsertDocument({ id: "nope", title: "x", expectedUpdatedAt: created.document.updatedAt });
+    const missing = await service.upsertDocument({
+      id: documentId("nope"),
+      title: "x",
+      expectedUpdatedAt: created.document.updatedAt,
+    });
 
     expect(errorKind(stale)).toBe("conflict");
     expect(value(fresh).change).toBe("updated");
     expect(errorKind(missing)).toBe("conflict");
-    expect(errorKind(await service.getDocument("nope"))).toBe("not_found");
+    expect(errorKind(await service.getDocument(documentId("nope")))).toBe("not_found");
   });
 
   it("eliminates TOCTOU races when concurrent upserts share expectedUpdatedAt", async () => {
     const service = setup();
-    const created = value(await service.upsertDocument({ id: "raced", title: "Initial" }));
+    const created = value(await service.upsertDocument({ id: documentId("raced"), title: "Initial" }));
     const expectedUpdatedAt = created.document.updatedAt;
 
     const results = await Promise.all([
-      service.upsertDocument({ id: "raced", title: "Writer A", expectedUpdatedAt }),
-      service.upsertDocument({ id: "raced", title: "Writer B", expectedUpdatedAt }),
+      service.upsertDocument({ id: documentId("raced"), title: "Writer A", expectedUpdatedAt }),
+      service.upsertDocument({ id: documentId("raced"), title: "Writer B", expectedUpdatedAt }),
     ]);
 
     const succeeded = results.filter((result) => result.ok);
@@ -188,64 +196,122 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
     expect(succeeded[0]?.ok && succeeded[0].value.change).toBe("updated");
     expect(!failed[0]?.ok && failed[0]?.error.kind).toBe("conflict");
 
-    const stored = value(await service.getDocument("raced"));
+    const stored = value(await service.getDocument(documentId("raced")));
     expect(stored.title).toBe(succeeded[0]?.ok ? succeeded[0].value.document.title : "");
   });
 
   it("lists with search, filters, limit and corpus-wide facets", async () => {
     const service = setup();
-    await service.upsertDocument({ id: "mcp-tools", title: "MCP tools", category: "reference", tags: ["mcp"] });
-    await service.upsertDocument({ id: "viewer", title: "Viewer", category: "guide", body: "Uses mcp too" });
-    await service.upsertDocument({ id: "unrelated", title: "Unrelated", category: "note" });
+    await service.upsertDocument({
+      id: documentId("mcp-tools"),
+      title: "MCP tools",
+      category: "reference",
+      tags: [tag("mcp")],
+    });
+    await service.upsertDocument({
+      id: documentId("viewer"),
+      title: "Viewer",
+      category: "guide",
+      body: "Uses mcp too",
+    });
+    await service.upsertDocument({ id: documentId("unrelated"), title: "Unrelated", category: "note" });
 
-    const listing = value(await service.listDocuments({ query: "mcp", limit: 1 }));
+    const listing = value(await service.listDocuments({ text: "mcp", limit: 1 }));
 
     expect(listing.total).toBe(2);
     expect(listing.items.map((item) => item.id)).toEqual(["mcp-tools"]);
     expect(listing.items[0]).not.toHaveProperty("body");
     expect(listing.facets.categories).toMatchObject({ reference: 1, guide: 1, note: 1 });
+    expect(listing.warnings).toEqual([]);
     expect(value(await service.listDocuments({ category: "guide" })).items.map((item) => item.id)).toEqual(["viewer"]);
-    expect(errorKind(await service.listDocuments({ limit: -1 }))).toBe("validation_error");
   });
 
-  it("deletes documents and validates ids at the boundary", async () => {
+  it("renders a single document view with safe HTML and TOC", async () => {
     const service = setup();
-    await service.upsertDocument({ id: "temp", title: "Temp" });
+    await service.upsertDocument({
+      id: documentId("doc-view"),
+      title: "Doc view",
+      body: "## Intro\n\n<script>alert(1)</script>\n\n## Details\n\nText.",
+    });
 
-    expect(await service.deleteDocument("temp")).toEqual({ ok: true, value: { id: "temp" } });
-    expect(errorKind(await service.deleteDocument("temp"))).toBe("not_found");
-    expect(errorKind(await service.getDocument("../../etc/passwd"))).toBe("validation_error");
-    expect(errorKind(await service.deleteDocument({ id: "temp" }))).toBe("validation_error");
+    const rendered = value(await service.getDocumentView(documentId("doc-view")));
+
+    expect(rendered.document.id).toBe("doc-view");
+    expect(rendered.html).toContain('<h2 id="intro">Intro</h2>');
+    expect(rendered.html).not.toContain("<script>");
+    expect(rendered.toc).toEqual([
+      { depth: 2, text: "Intro", anchor: "intro" },
+      { depth: 2, text: "Details", anchor: "details" },
+    ]);
+    expect(errorKind(await service.getDocumentView(documentId("missing")))).toBe("not_found");
   });
 
-  it("renders a T3 view, honoring selection and filters", async () => {
+  it("deletes documents and reports not_found on repeat", async () => {
     const service = setup();
-    await service.upsertDocument({ id: "first", title: "First", category: "guide", body: "## One\n\n## Two" });
-    await service.upsertDocument({ id: "second", title: "Second", category: "note" });
+    await service.upsertDocument({ id: documentId("temp"), title: "Temp" });
 
-    const all = value(await service.renderT3View({ selectedId: "first", title: "My docs" }));
-    const filtered = value(await service.renderT3View({ category: "note", selectedId: "first" }));
-    const empty = value(await service.renderT3View({ query: "zzz" }));
+    expect(await service.deleteDocument(documentId("temp"))).toEqual({ ok: true, value: { id: "temp" } });
+    expect(errorKind(await service.deleteDocument(documentId("temp")))).toBe("not_found");
+  });
 
-    expect(all).toMatchObject({ title: "My docs", documentCount: 2, selectedId: "first" });
+  it("renders a T3 view and fragment, honoring selection and filters", async () => {
+    const service = setup();
+    await service.upsertDocument({
+      id: documentId("first"),
+      title: "First",
+      category: "guide",
+      body: "## One\n\n## Two",
+    });
+    await service.upsertDocument({ id: documentId("second"), title: "Second", category: "note" });
+
+    const all = value(await service.renderT3View({ selectedId: documentId("first"), title: "My docs" }));
+    const filtered = value(await service.renderT3View({ category: "note", selectedId: documentId("first") }));
+    const empty = value(await service.renderT3View({ text: "zzz" }));
+    const fragment = value(await service.renderT3Fragment({ selectedId: documentId("second"), title: "Frag" }));
+
+    expect(all).toMatchObject({ title: "My docs", documentCount: 2, selectedId: "first", warnings: [] });
     expect(all.html).toContain("<title>My docs</title>");
     expect(all.html).toContain('<h2 id="first--one">One</h2>');
-    expect(filtered).toMatchObject({ title: "Context documents", documentCount: 2, selectedId: "first" });
-    expect(empty).toMatchObject({ documentCount: 0, selectedId: null });
+    expect(filtered).toMatchObject({ title: "Context documents", documentCount: 2, selectedId: "first", warnings: [] });
+    expect(empty).toMatchObject({ documentCount: 0, selectedId: null, warnings: [] });
     expect(empty.html).toContain("No documents to show.");
-    expect(errorKind(await service.renderT3View({ selectedId: "missing" }))).toBe("not_found");
-    expect(errorKind(await service.renderT3View({ bogus: true }))).toBe("validation_error");
+    expect(fragment).toMatchObject({ title: "Frag", documentCount: 2, selectedId: "second", warnings: [] });
+    expect(fragment.fragment).not.toContain("<!doctype html>");
+    expect(fragment.fragment).toContain('data-cm-selected="second"');
+    expect(errorKind(await service.renderT3View({ selectedId: documentId("missing") }))).toBe("not_found");
   });
 
   it("refuses to render views that exceed the html_render size limit", async () => {
     const service = setup();
     for (let index = 0; index < 3; index += 1) {
-      await service.upsertDocument({ id: `big-${index}`, title: "Big", body: "x".repeat(200_000) });
+      await service.upsertDocument({ id: documentId(`big-${index}`), title: "Big", body: "x".repeat(200_000) });
     }
 
     const result = await service.renderT3View();
 
     expect(result).toMatchObject({ ok: false, error: { kind: "validation_error", issues: [{ path: "limit" }] } });
     expect(value(await service.renderT3View({ limit: 1 })).documentCount).toBe(1);
+  });
+});
+
+describe("ContextService compile-time type safety", () => {
+  it("rejects untyped inputs at compile time", () => {
+    const checkTypes = (service: ContextService) => {
+      // @ts-expect-error raw string is not a branded DocumentId
+      void service.getDocument("plain-string");
+      // @ts-expect-error raw string is not a branded DocumentId
+      void service.getDocumentView("plain-string");
+      // @ts-expect-error raw string is not a branded DocumentId
+      void service.deleteDocument("plain-string");
+      // @ts-expect-error unknown query property must be rejected
+      void service.listDocuments({ bogus: true });
+      // @ts-expect-error raw string id is not a branded DocumentId
+      void service.upsertDocument({ id: "plain-string", title: "No" });
+      // @ts-expect-error unknown render property must be rejected
+      void service.renderT3View({ bogus: true });
+      // @ts-expect-error unknown fragment property must be rejected
+      void service.renderT3Fragment({ bogus: true });
+    };
+    expect(typeof checkTypes).toBe("function");
   });
 });

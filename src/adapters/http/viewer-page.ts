@@ -4,7 +4,7 @@ import type { DocumentWarning, DomainError } from "../../domain/types.js";
 export interface ViewerPageInput {
   readonly title: string;
   readonly docsDir: string;
-  readonly fragment: string;
+  readonly fragment?: string;
   readonly warnings?: readonly DocumentWarning[];
   readonly error?: DomainError;
 }
@@ -41,7 +41,7 @@ export function renderViewerPage(input: ViewerPageInput): string {
     "</div>",
     "</header>",
     `<div data-viewer-alert>${alerts}</div>`,
-    input.fragment,
+    input.fragment ?? '<div class="cm" data-cm-root></div>',
     "</div>",
     `<script>${VIEWER_SCRIPT}</script>`,
     "</body>",

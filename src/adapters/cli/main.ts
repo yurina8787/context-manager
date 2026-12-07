@@ -3,6 +3,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { ContextService, type UpsertOutcome } from "../../app/context-service.js";
+import {
+  parseDocumentId,
+  parseDocumentQueryInput,
+  parseRenderViewInput,
+  parseUpsertDocumentInput,
+} from "../../contracts/schemas.js";
 import { serializeDocumentMarkdown } from "../../domain/markdown.js";
 import type { Clock } from "../../domain/ports.js";
 import type { DocumentWarning, DomainError, Result } from "../../domain/types.js";
@@ -88,7 +94,7 @@ async function main(argv: readonly string[]): Promise<number> {
       case "upsert":
         return await upsert(service, values);
       case "delete":
-        return report(await service.deleteDocument(requireId(rest, "delete")), ({ id }) => `Deleted ${id}\n`);
+        return await remove(service, requireId(rest, "delete"));
       case "render-html":
         return await renderHtml(service, values);
       case "serve":
@@ -118,35 +124,43 @@ async function init(service: ContextService, docsDir: string): Promise<number> {
     process.stdout.write(`${docsDir} already holds ${listing.value.total} document(s).\n`);
     return 0;
   }
+  const initial = parseUpsertDocumentInput({
+    id: "getting-started",
+    title: "Getting started",
+    summary: "How to add, find and view context documents.",
+    category: "guide",
+    tags: ["context-manager"],
+    body: [
+      "Each document is one Markdown file with frontmatter in this directory.",
+      "",
+      "## Add a document",
+      "",
+      "```sh",
+      'context-manager upsert --id my-topic --title "My topic" --category note --body-file notes.md',
+      "```",
+      "",
+      "## View documents",
+      "",
+      "- `context-manager serve` starts a live viewer on 127.0.0.1.",
+      "- `context-manager render-html --out view.html` writes a page for T3 Code `html_render`.",
+      "- `context-manager mcp` exposes the same operations to agents over MCP.",
+    ].join("\n"),
+  });
+  if (!initial.ok) {
+    return failure(initial.error);
+  }
   return report(
-    await service.upsertDocument({
-      id: "getting-started",
-      title: "Getting started",
-      summary: "How to add, find and view context documents.",
-      category: "guide",
-      tags: ["context-manager"],
-      body: [
-        "Each document is one Markdown file with frontmatter in this directory.",
-        "",
-        "## Add a document",
-        "",
-        "```sh",
-        'context-manager upsert --id my-topic --title "My topic" --category note --body-file notes.md',
-        "```",
-        "",
-        "## View documents",
-        "",
-        "- `context-manager serve` starts a live viewer on 127.0.0.1.",
-        "- `context-manager render-html --out view.html` writes a page for T3 Code `html_render`.",
-        "- `context-manager mcp` exposes the same operations to agents over MCP.",
-      ].join("\n"),
-    }),
+    await service.upsertDocument(initial.value),
     ({ document }) => `Initialized ${docsDir} with ${document.id}.md\n`,
   );
 }
 
 async function list(service: ContextService, values: Values): Promise<number> {
-  const result = await service.listDocuments(queryInput(values));
+  const query = parseDocumentQueryInput(queryInput(values));
+  if (!query.ok) {
+    return failure(query.error);
+  }
+  const result = await service.listDocuments(query.value);
   if (values.json === true || !result.ok) {
     return report(result, (listing) => `${JSON.stringify(listing, null, 2)}\n`);
   }
@@ -160,9 +174,21 @@ async function list(service: ContextService, values: Values): Promise<number> {
 }
 
 async function get(service: ContextService, id: string, values: Values): Promise<number> {
-  return report(await service.getDocument(id), (document) =>
+  const parsedId = parseDocumentId(id);
+  if (!parsedId.ok) {
+    return failure(parsedId.error);
+  }
+  return report(await service.getDocument(parsedId.value), (document) =>
     values.json === true ? `${JSON.stringify(document, null, 2)}\n` : serializeDocumentMarkdown(document),
   );
+}
+
+async function remove(service: ContextService, id: string): Promise<number> {
+  const parsedId = parseDocumentId(id);
+  if (!parsedId.ok) {
+    return failure(parsedId.error);
+  }
+  return report(await service.deleteDocument(parsedId.value), ({ id: deletedId }) => `Deleted ${deletedId}\n`);
 }
 
 async function upsert(service: ContextService, values: Values): Promise<number> {
@@ -182,7 +208,11 @@ async function upsert(service: ContextService, values: Values): Promise<number> 
       input[key] = value;
     }
   }
-  return report(await service.upsertDocument(input), (outcome: UpsertOutcome) =>
+  const command = parseUpsertDocumentInput(input);
+  if (!command.ok) {
+    return failure(command.error);
+  }
+  return report(await service.upsertDocument(command.value), (outcome: UpsertOutcome) =>
     values.json === true
       ? `${JSON.stringify(outcome, null, 2)}\n`
       : `${outcome.change} ${outcome.document.id} (updatedAt ${outcome.document.updatedAt})\n`,
@@ -193,7 +223,11 @@ async function renderHtml(service: ContextService, values: Values): Promise<numb
   const input: Record<string, unknown> = { ...queryInput(values) };
   if (values.selected !== undefined) input.selectedId = values.selected;
   if (values.title !== undefined) input.title = values.title;
-  const result = await service.renderT3View(input);
+  const request = parseRenderViewInput(input);
+  if (!request.ok) {
+    return failure(request.error);
+  }
+  const result = await service.renderT3View(request.value);
   if (!result.ok) {
     return failure(result.error);
   }
