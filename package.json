@@ -1,0 +1,26 @@
+{
+  "name": "context-manager",
+  "version": "0.1.0",
+  "description": "Markdown context documents for coding agents, viewable in T3 Code via MCP, html_render, and a local live viewer.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run check:boundaries && npm run test && npm run build"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
