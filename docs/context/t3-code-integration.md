@@ -13,8 +13,8 @@ updatedAt: 2026-12-07T10:34:34.420Z
 
 公式 T3 Code 環境で確実に動作する 2 経路を共通の `ContextService` 上に用意しています。
 
-1. **スレッド内インライン表示 (MCP + `html_render`)**: `context_render_t3_view` が返す自己完結 HTML を T3 の `html_preview` と `html_render` へ渡します。常駐サーバーなしで検索、カテゴリ絞り込み、目次ジャンプが使えます。
-2. **別タブ常駐ビューア (`serve` + `preview_*`)**: `context-manager serve` が `127.0.0.1` で軽量 HTTP サーバーを起動し、`/api/events` (SSE) でファイル変更を即時反映します。
+1. **スレッド内インライン表示 (MCP + `html_render`)**: `context_render_t3_view` が返す自己完結 HTML を T3 の `html_preview` と `html_render` へ渡します。常駐サーバーなしで検索、カテゴリ絞り込み、目次ジャンプが使え、スキップされたファイルがある場合は警告コールアウトを併記します。
+2. **別タブ常駐ビューア (`serve` + `preview_*`)**: `context-manager serve` が `127.0.0.1` で軽量 HTTP サーバーを起動し、`/api/events` (SSE) でファイル変更を即時反映します。不正なファイルがあっても HTTP 200 で有効なドキュメントを表示しつつアラート欄に警告を出します。
 
 ## T3 Code への MCP 登録
 

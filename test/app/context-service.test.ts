@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { FileDocumentRepository } from "../../src/adapters/fs/file-document-repository.js";
 import { InMemoryDocumentRepository } from "../../src/adapters/memory/in-memory-document-repository.js";
@@ -200,6 +202,20 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
     expect(stored.title).toBe(succeeded[0]?.ok ? succeeded[0].value.document.title : "");
   });
 
+  it("eliminates TOCTOU races even when two concurrent upserts land within the same millisecond", async () => {
+    const fixedIso = "2026-06-01T12:00:00.000Z";
+    const service = new ContextService({ repository: createRepository(), clock: { nowIso: () => fixedIso } });
+    const created = value(await service.upsertDocument({ id: documentId("same-ms"), title: "Initial" }));
+
+    const results = await Promise.all([
+      service.upsertDocument({ id: documentId("same-ms"), title: "Writer A", expectedUpdatedAt: created.document.updatedAt }),
+      service.upsertDocument({ id: documentId("same-ms"), title: "Writer B", expectedUpdatedAt: created.document.updatedAt }),
+    ]);
+
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    expect(results.filter((result) => !result.ok && result.error.kind === "conflict")).toHaveLength(1);
+  });
+
   it("lists with search, filters, limit and corpus-wide facets", async () => {
     const service = setup();
     await service.upsertDocument({
@@ -295,7 +311,10 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
 });
 
 describe("ContextService compile-time type safety", () => {
-  it("rejects untyped inputs at compile time", () => {
+  it("rejects untyped inputs at compile time and performs no boundary Zod parsing internally", () => {
+    const source = readFileSync(path.resolve("src/app/context-service.ts"), "utf8");
+    expect(source).not.toMatch(/\bparse(DocumentId|DocumentQueryInput|UpsertDocumentInput|RenderViewInput)\b/);
+
     const checkTypes = (service: ContextService) => {
       // @ts-expect-error raw string is not a branded DocumentId
       void service.getDocument("plain-string");

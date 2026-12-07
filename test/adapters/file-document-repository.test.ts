@@ -164,4 +164,37 @@ describe("FileDocumentRepository", () => {
       value: { id: "handmade", title: "Handmade", tags: [], summary: "", body: "# Hi" },
     });
   });
+
+  it("propagates partial-failure warnings through ContextService list, renderT3View, and renderT3Fragment", async () => {
+    const { root, repository, service } = setup();
+    await repository.save(makeDocument({ id: "valid", title: "Valid doc" }));
+    writeFileSync(path.join(root, "Bad_Name.md"), "# Bad");
+    writeFileSync(path.join(root, "broken.md"), "missing frontmatter");
+
+    const listed = await service.listDocuments();
+    const rendered = await service.renderT3View();
+    const fragment = await service.renderT3Fragment();
+
+    const expectedWarnings = [
+      { file: "Bad_Name.md", kind: "invalid_filename" },
+      { file: "broken.md", kind: "invalid_document", issues: [{ path: "frontmatter" }] },
+    ];
+    expect(listed.ok && listed.value).toMatchObject({
+      total: 1,
+      items: [{ id: "valid" }],
+      warnings: expectedWarnings,
+    });
+    expect(rendered.ok && rendered.value).toMatchObject({
+      documentCount: 1,
+      selectedId: "valid",
+      warnings: expectedWarnings,
+    });
+    expect(rendered.ok && rendered.value.html).toContain("data-cm-warnings");
+    expect(fragment.ok && fragment.value).toMatchObject({
+      documentCount: 1,
+      selectedId: "valid",
+      warnings: expectedWarnings,
+    });
+    expect(fragment.ok && fragment.value.fragment).toContain("data-cm-warnings");
+  });
 });

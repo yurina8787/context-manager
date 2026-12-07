@@ -1,10 +1,12 @@
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FileDocumentRepository } from "../../src/adapters/fs/file-document-repository.js";
 import { type ViewerServer, createViewerServer } from "../../src/adapters/http/viewer-server.js";
 import { ContextService } from "../../src/app/context-service.js";
+import type { DocumentRepository } from "../../src/domain/ports.js";
+import { err, ioError } from "../../src/domain/types.js";
 import { FakeClock } from "../support/clock.js";
 import { documentId, tag } from "../support/documents.js";
 import { makeTempDir } from "../support/temp-dir.js";
@@ -81,7 +83,34 @@ async function openEvents(url: string) {
   };
 }
 
+function extractViewerAlert(html: string): string {
+  const startMarker = "<div data-viewer-alert>";
+  const start = html.indexOf(startMarker);
+  if (start === -1) return "";
+  let depth = 1;
+  let index = start + startMarker.length;
+  const tagPattern = /<\/?div\b[^>]*>/gi;
+  tagPattern.lastIndex = index;
+  while (depth > 0) {
+    const match = tagPattern.exec(html);
+    if (match === null) break;
+    depth += match[0].startsWith("</") ? -1 : 1;
+    if (depth === 0) {
+      return html.slice(start + startMarker.length, match.index);
+    }
+    index = tagPattern.lastIndex;
+  }
+  return "";
+}
+
 describe("viewer server", () => {
+  it("delegates rendering to ContextService without importing domain markdown or HTML renderers", () => {
+    const source = readFileSync(path.resolve("src/adapters/http/viewer-server.ts"), "utf8");
+
+    expect(source).not.toMatch(/domain\/markdown/);
+    expect(source).not.toMatch(/domain\/t3-html-renderer/);
+  });
+
   it("binds to 127.0.0.1 on an ephemeral port", async () => {
     const { url, port } = await start();
 
@@ -99,10 +128,12 @@ describe("viewer server", () => {
     expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(response.headers.get("content-security-policy")).toContain("default-src 'none'");
     expect(html).toContain("data-viewer-theme");
-    expect(html).toContain(':root[data-theme="dark"]');
-    expect(html).toContain('new EventSource("/api/events")');
+    expect(html).toContain("data-viewer-live");
+    expect(html).toContain("data-viewer-alert");
+    expect(html).toContain("data-cm-root");
     expect(html).toContain("data-cm-search");
     expect(html).toContain('data-cm-filter="category"');
+    expect(html).toContain("/api/events");
     expect(html).toContain('<a href="#architecture-overview--domain" data-cm-toc>Domain</a>');
     expect(html).toContain('<h2 id="architecture-overview--adapters">Adapters</h2>');
   });
@@ -212,11 +243,11 @@ describe("viewer server", () => {
     };
 
     expect(page.status).toBe(200);
-    const alertMatch = /<div data-viewer-alert>([\s\S]*?)<\/div>\s*<style>/.exec(html);
-    expect(alertMatch?.[1]).toContain('role="alert"');
-    expect(alertMatch?.[1]).toContain("Bad_Name.md");
-    expect(alertMatch?.[1]).toContain("broken.md");
-    expect(alertMatch?.[1]).toContain("frontmatter");
+    const alertHtml = extractViewerAlert(html);
+    expect(alertHtml).toContain('role="alert"');
+    expect(alertHtml).toContain("Bad_Name.md");
+    expect(alertHtml).toContain("broken.md");
+    expect(alertHtml).toContain("frontmatter");
     expect(html).toContain('<article class="cm-doc" data-cm-doc="architecture-overview">');
     expect(api.status).toBe(200);
     expect(listing.items.map((item) => item.id)).toEqual(["architecture-overview"]);
@@ -224,5 +255,29 @@ describe("viewer server", () => {
       { file: "Bad_Name.md", kind: "invalid_filename" },
       { file: "broken.md", kind: "invalid_document", issues: [{ path: "frontmatter" }] },
     ]);
+  });
+
+  it("returns HTTP 500 with an alert and live-refresh placeholder on repository I/O failures", async () => {
+    const docsDir = makeTempDir();
+    const failingRepo: DocumentRepository = {
+      list: async () => err(ioError("disk offline")),
+      getById: async () => err(ioError("disk offline")),
+      save: async () => err(ioError("disk offline")),
+      delete: async () => err(ioError("disk offline")),
+    };
+    const service = new ContextService({ repository: failingRepo, clock: new FakeClock() });
+    const viewer = createViewerServer({ service, docsDir });
+    servers.push(viewer);
+    const { url } = await viewer.listen(0);
+
+    const page = await fetch(url);
+    const html = await page.text();
+
+    expect(page.status).toBe(500);
+    const alertHtml = extractViewerAlert(html);
+    expect(alertHtml).toContain('role="alert"');
+    expect(alertHtml).toContain("io_error");
+    expect(alertHtml).toContain("disk offline");
+    expect(html).toContain("data-cm-root");
   });
 });

@@ -10,10 +10,10 @@ Each layer has one job, enforced automatically by `scripts/check-boundaries.mjs`
 | --- | --- | --- |
 | `src/domain` | `src/domain` only | Branded types, Result/DomainError unions, Markdown parser/sanitizer, search ranking, T3 HTML renderer |
 | `src/contracts` | `zod`, `src/domain` | Boundary parsing schemas for IDs, tags, queries, upserts, and view requests |
-| `src/app` | `src/domain`, `src/contracts` | `ContextService` use cases (idempotent upsert, optimistic concurrency, view assembly) |
-| `src/adapters` | Inner layers + Node/SDK | `fs` (one `<id>.md` per document, atomic rename), `memory`, `mcp`, `http` live viewer, `cli` |
+| `src/app` | `src/domain`, `src/contracts` | Typed `ContextService` use cases (idempotent upsert, atomic optimistic concurrency, document & T3 view assembly) |
+| `src/adapters` | Inner layers + Node/SDK | `fs` (one `<id>.md` per document, atomic rename, per-id lock, partial-failure warnings), `memory`, `mcp`, `http` live viewer, `cli` |
 
-`FileDocumentRepository` stores one document per Markdown file with YAML frontmatter rather than sharing one JSON state file, so concurrent edits to different documents never collide.
+`FileDocumentRepository` stores one document per Markdown file with YAML frontmatter rather than sharing one JSON state file, serializes per-id writes so `expectedUpdatedAt` checks are race-free, and returns non-fatal `warnings` for invalid filenames or corrupted `.md` files while still serving all valid documents. Adapters parse external input once at the boundary and pass validated domain/contract types into `ContextService`.
 
 ## Quick start
 
@@ -45,11 +45,11 @@ Register the stdio MCP server in T3 Code via `t3_mcp_server_update`:
 
 Exposed MCP tools:
 
-- `context_list_documents`
+- `context_list_documents` (returns `{ items, total, facets, warnings }`)
 - `context_get_document`
 - `context_upsert_document`
 - `context_delete_document`
-- `context_render_t3_view` (returns `{ title, documentCount, selectedId, html }` for `html_preview` and `html_render`)
+- `context_render_t3_view` (returns `{ title, documentCount, selectedId, html, warnings }` for `html_preview` and `html_render`)
 
 ### 2. Live local viewer (`serve` + `preview_*`)
 

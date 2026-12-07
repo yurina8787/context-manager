@@ -71,14 +71,14 @@ describe("MCP server", () => {
     const file = path.join(docsDir, "mcp-notes.md");
 
     const created = await call(client, "context_upsert_document", {
-      id: "mcp-notes",
-      title: "MCP notes",
+      id: "  mcp-notes  ",
+      title: "  MCP   notes ",
       category: "reference",
-      tags: ["MCP"],
+      tags: ["MCP", "mcp"],
       body: "## Tools\n\nFive of them.",
     });
     expect(created.isError).toBe(false);
-    expect(created.json).toMatchObject({ change: "created", document: { id: "mcp-notes", tags: ["mcp"] } });
+    expect(created.json).toMatchObject({ change: "created", document: { id: "mcp-notes", title: "MCP notes", tags: ["mcp"] } });
     expect(readFileSync(file, "utf8")).toContain('title: "MCP notes"');
 
     const repeated = await call(client, "context_upsert_document", { id: "mcp-notes", title: "MCP notes" });

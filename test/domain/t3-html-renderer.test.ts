@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import { escapeHtml, sanitizeUrl, serializeJsonForScript } from "../../src/domain/html.js";
 import {
@@ -43,6 +44,180 @@ function scriptBodies(html: string): string[] {
   return [...html.matchAll(/<script(?: [^>]*)?>([\s\S]*?)<\/script>/g)].map((match) => match[1] ?? "");
 }
 
+function cssDeclarations(css: string, selector: string): Record<string, string> {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`).exec(css);
+  const declarations: Record<string, string> = {};
+  for (const part of (match?.[1] ?? "").split(";")) {
+    const colon = part.indexOf(":");
+    if (colon === -1) continue;
+    const key = part.slice(0, colon).trim();
+    const value = part.slice(colon + 1).trim();
+    if (key !== "") declarations[key] = value;
+  }
+  return declarations;
+}
+
+class FakeElement {
+  readonly tag: string;
+  readonly attrs = new Map<string, string>();
+  readonly children: FakeElement[] = [];
+  parentElement: FakeElement | null = null;
+  hidden = false;
+  textContent = "";
+  value = "";
+
+  constructor(tag: string, attrs: Record<string, string> = {}, text = "") {
+    this.tag = tag;
+    for (const [k, v] of Object.entries(attrs)) {
+      this.attrs.set(k, v);
+    }
+    this.textContent = text;
+  }
+
+  append(...nodes: FakeElement[]): this {
+    for (const node of nodes) {
+      node.parentElement = this;
+      this.children.push(node);
+    }
+    return this;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+  }
+
+  matches(selector: string): boolean {
+    const tagMatch = /^([a-z]+)?(?:\[([^=\]]+)(?:="([^"]*)")?\])?$/i.exec(selector.trim());
+    if (!tagMatch) return false;
+    const [, tag, attr, attrValue] = tagMatch;
+    if (tag !== undefined && tag.toLowerCase() !== this.tag.toLowerCase()) return false;
+    if (attr !== undefined) {
+      if (!this.attrs.has(attr)) return false;
+      if (attrValue !== undefined && this.attrs.get(attr) !== attrValue) return false;
+    }
+    return true;
+  }
+
+  closest(selector: string): FakeElement | null {
+    let cursor: FakeElement | null = this;
+    while (cursor !== null) {
+      if (cursor.matches(selector)) return cursor;
+      cursor = cursor.parentElement;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector: string): FakeElement[] {
+    const found: FakeElement[] = [];
+    const visit = (node: FakeElement) => {
+      for (const child of node.children) {
+        if (child.matches(selector)) found.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return found;
+  }
+
+  querySelector(selector: string): FakeElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+}
+
+function createFakeRoot(fragmentHtml: string): {
+  root: FakeElement;
+  search: FakeElement;
+  categoryFilter: FakeElement;
+  statusFilter: FakeElement;
+  count: FakeElement;
+  empty: FakeElement;
+  items: FakeElement[];
+  buttons: FakeElement[];
+  articles: FakeElement[];
+} {
+  const [dataBody] = scriptBodies(fragmentHtml).filter((body) => body.startsWith("["));
+  const docs = JSON.parse(dataBody ?? "[]") as Array<{ id: string }>;
+  const selectedMatch = /data-cm-selected="([^"]+)"/.exec(fragmentHtml);
+  const root = new FakeElement("div", {
+    "data-cm-root": "",
+    ...(selectedMatch?.[1] !== undefined ? { "data-cm-selected": selectedMatch[1] } : {}),
+  });
+  const search = new FakeElement("input", { "data-cm-search": "" });
+  const categoryFilter = new FakeElement("select", { "data-cm-filter": "category" });
+  const statusFilter = new FakeElement("select", { "data-cm-filter": "status" });
+  const count = new FakeElement("p", { "data-cm-count": "" });
+  const empty = new FakeElement("p", { "data-cm-empty": "" });
+  const items: FakeElement[] = [];
+  const buttons: FakeElement[] = [];
+  const articles: FakeElement[] = [];
+  for (const doc of docs) {
+    const item = new FakeElement("li", { "data-cm-item": doc.id });
+    const button = new FakeElement("button", { "data-cm-select": doc.id });
+    item.append(button);
+    items.push(item);
+    buttons.push(button);
+    articles.push(new FakeElement("article", { "data-cm-doc": doc.id }));
+  }
+  const dataScript = new FakeElement("script", { "data-cm-data": "" }, dataBody ?? "[]");
+  root.append(search, categoryFilter, statusFilter, count, empty, ...items, ...articles, dataScript);
+  return { root, search, categoryFilter, statusFilter, count, empty, items, buttons, articles };
+}
+
+function createFakeHost() {
+  const container = new FakeElement("body");
+  const listeners = new Map<string, Array<(event: unknown) => void>>();
+  const addListenerCalls: string[] = [];
+  let currentUrl = "http://127.0.0.1:4173/";
+  const fakeDocument = {
+    querySelectorAll: (selector: string) => container.querySelectorAll(selector),
+    querySelector: (selector: string) => container.querySelector(selector),
+    getElementById: () => null,
+    addEventListener: (type: string, listener: (event: unknown) => void) => {
+      addListenerCalls.push(type);
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
+    },
+    dispatchEvent: (event: { type: string; target?: unknown; preventDefault?: () => void }) => {
+      for (const listener of listeners.get(event.type) ?? []) {
+        listener(event);
+      }
+    },
+  };
+  const fakeWindow: Record<string, unknown> = {
+    document: fakeDocument,
+    location: {
+      get href() {
+        return currentUrl;
+      },
+    },
+    history: {
+      state: null,
+      replaceState: (_state: unknown, _title: string, url: string) => {
+        currentUrl = url;
+      },
+    },
+    URL,
+    Array,
+    Set,
+    JSON,
+  };
+  fakeWindow.window = fakeWindow;
+  const context = vm.createContext(fakeWindow);
+  return {
+    container,
+    document: fakeDocument,
+    addListenerCalls,
+    getUrl: () => currentUrl,
+    runScript: (script: string) => vm.runInContext(script, context),
+  };
+}
+
 describe("renderT3DocumentsHtml", () => {
   const html = renderT3DocumentsHtml({
     title: "Context <docs>",
@@ -60,12 +235,15 @@ describe("renderT3DocumentsHtml", () => {
   });
 
   it("keeps html, body and the outer wrapper transparent without vh, 100% heights or outer padding", () => {
-    expect(css).toMatch(/html, body \{ background: transparent; \}/);
-    expect(css).toMatch(/\.cm \{ background: transparent;/);
+    expect(cssDeclarations(css, "html, body").background).toBe("transparent");
+    const rootStyle = cssDeclarations(css, ".cm");
+    expect(rootStyle.background).toBe("transparent");
+    expect(rootStyle.padding).toBeUndefined();
+    expect(rootStyle.border).toBeUndefined();
+    expect(rootStyle.margin).toBeUndefined();
+    expect(rootStyle["box-shadow"]).toBeUndefined();
     expect(css).not.toMatch(/\d+(?:\.\d+)?d?vh\b/);
     expect(css).not.toMatch(/height:\s*100%/);
-    const rootRule = /\.cm \{([^}]*)\}/.exec(css)?.[1] ?? "";
-    expect(rootRule).not.toMatch(/padding|border|margin|box-shadow/);
   });
 
   it("uses only the T3 theme variables and never accent surfaces for badges", () => {
@@ -73,12 +251,15 @@ describe("renderT3DocumentsHtml", () => {
 
     expect([...used].filter((name) => !ALLOWED_VARIABLES.has(name))).toEqual([]);
     expect(css).not.toContain("--accent");
-    expect(css).toMatch(/\.cm-badge \{ background: var\(--secondary\); color: var\(--secondary-foreground\);/);
+    const badgeStyle = cssDeclarations(css, ".cm-badge");
+    expect(badgeStyle.background).toBe("var(--secondary)");
+    expect(badgeStyle.color).toBe("var(--secondary-foreground)");
     expect(css).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
   });
 
   it("switches to a single column below 560px", () => {
-    expect(css).toMatch(/@media \(max-width: 559px\) \{\s*\.cm-layout \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+    const mobileBlock = /@media\s*\(max-width:\s*559px\)\s*\{([\s\S]*?)\n\}/.exec(css)?.[1] ?? "";
+    expect(cssDeclarations(mobileBlock, ".cm-layout")["grid-template-columns"]).toBe("minmax(0, 1fr)");
   });
 
   it("escapes every piece of dynamic data", () => {
@@ -125,20 +306,17 @@ describe("renderT3DocumentsHtml", () => {
     expect(empty).toContain("<script type=\"application/json\" data-cm-data>[]</script>");
   });
 
-  it("renders a compact escaped warning callout while keeping valid documents visible", () => {
-    const withWarnings = renderT3DocumentsHtml({
-      title: "With warnings",
-      documents: [guide],
-      warnings: [
-        { file: "Bad_<Name>.md", kind: "invalid_filename", message: "Invalid filename <script>alert(1)</script>" },
-        {
-          file: "broken.md",
-          kind: "invalid_document",
-          message: "Invalid document frontmatter.",
-          issues: [{ path: "frontmatter", message: "Missing closing ---." }],
-        },
-      ],
-    });
+  it("renders a compact escaped warning callout alongside valid documents and in empty views", () => {
+    const warnings = [
+      { file: "Bad_<Name>.md", kind: "invalid_filename" as const, message: "Invalid filename <script>alert(1)</script>" },
+      {
+        file: "broken.md",
+        kind: "invalid_document" as const,
+        message: "Invalid document frontmatter.",
+        issues: [{ path: "frontmatter", message: "Missing closing ---." }],
+      },
+    ];
+    const withWarnings = renderT3DocumentsHtml({ title: "With warnings", documents: [guide], warnings });
     const outsideScripts = withWarnings.replace(/<script(?: [^>]*)?>[\s\S]*?<\/script>/g, "");
 
     expect(outsideScripts).toContain("data-cm-warnings");
@@ -148,6 +326,71 @@ describe("renderT3DocumentsHtml", () => {
     expect(outsideScripts).toContain("frontmatter");
     expect(outsideScripts).not.toContain("<script>alert(1)</script>");
     expect(outsideScripts).toContain('<article class="cm-doc" data-cm-doc="setup-guide">');
+
+    const emptyWithWarnings = renderT3DocumentsFragment({ title: "Only broken", documents: [], warnings });
+    expect(emptyWithWarnings).toContain("data-cm-warnings");
+    expect(emptyWithWarnings).toContain("No documents to show.");
+  });
+
+  it("binds controller listeners idempotently across multiple fragment mounts and preserves state on cm:refresh", () => {
+    const fragmentA = renderT3DocumentsFragment({
+      title: "First mount",
+      documents: [hostile, guide],
+      selectedId: documentId("setup-guide"),
+      warnings: [],
+    });
+    const fragmentB = renderT3DocumentsFragment({
+      title: "Second mount",
+      documents: [hostile, guide],
+      selectedId: documentId("hostile"),
+      warnings: [],
+    });
+    const controllerScript = scriptBodies(fragmentA).find((body) => !body.startsWith("[")) ?? "";
+    expect(controllerScript.length).toBeGreaterThan(0);
+
+    const host = createFakeHost();
+    const mountA = createFakeRoot(fragmentA);
+    const mountB = createFakeRoot(fragmentB);
+
+    host.container.append(mountA.root);
+    host.runScript(controllerScript);
+    expect(host.addListenerCalls).toEqual(["input", "change", "click", "cm:refresh"]);
+
+    // Mount a second fragment and run the controller script again: listeners must not duplicate.
+    host.container.append(mountB.root);
+    host.runScript(controllerScript);
+    expect(host.addListenerCalls).toEqual(["input", "change", "click", "cm:refresh"]);
+
+    // Both roots initialized independently with their own selected document.
+    expect(mountA.articles[0]?.hidden).toBe(true);
+    expect(mountA.articles[1]?.hidden).toBe(false);
+    expect(mountB.articles[0]?.hidden).toBe(false);
+    expect(mountB.articles[1]?.hidden).toBe(true);
+
+    // Searching in mount B filters only mount B.
+    mountB.search.value = "npm install";
+    host.document.dispatchEvent({ type: "input", target: mountB.search });
+    expect(mountB.count.textContent).toBe("1 of 2 documents");
+    expect(mountB.articles[1]?.hidden).toBe(false);
+    expect(mountA.count.textContent).toBe("2 documents");
+
+    // Selecting an item in mount A updates its selection and URL without disturbing mount B.
+    host.document.dispatchEvent({ type: "click", target: mountA.buttons[0] });
+    expect(mountA.buttons[0]?.getAttribute("aria-current")).toBe("true");
+    expect(mountA.articles[0]?.hidden).toBe(false);
+    expect(host.getUrl()).toContain("doc=hostile");
+    expect(mountB.count.textContent).toBe("1 of 2 documents");
+
+    // Replacing mount A DOM node and dispatching cm:refresh preserves mount A's filter/selection state.
+    mountA.search.value = "setup";
+    host.document.dispatchEvent({ type: "input", target: mountA.search });
+    const replacementA = createFakeRoot(fragmentA);
+    replacementA.root.parentElement = host.container;
+    host.container.children[0] = replacementA.root;
+    host.document.dispatchEvent({ type: "cm:refresh" });
+    expect(replacementA.search.value).toBe("setup");
+    expect(replacementA.count.textContent).toBe("1 of 2 documents");
+    expect(replacementA.articles[1]?.hidden).toBe(false);
   });
 });
 
