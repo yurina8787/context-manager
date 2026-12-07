@@ -14,6 +14,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "check:boundaries": "node scripts/check-boundaries.mjs",
+    "install:skills": "node scripts/install-skills.mjs",
     "test": "vitest run",
     "check": "npm run typecheck && npm run check:boundaries && npm run test && npm run build"
   },

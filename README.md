@@ -23,12 +23,21 @@ Markdown context and ER atlas for coding agents, with Ports & Adapters boundarie
 | `src/app` | `src/domain`, `src/contracts` | Typed `ContextService` use cases (`listDocuments`, `getDocument`, `getDocumentView`, `upsertDocument`, `deleteDocument`, `getAtlas`, `renderT3View`) |
 | `src/adapters` | Inner layers + Node/SDK | `fs` (one `<id>.md` per document, atomic rename, per-id lock, partial-failure warnings), `memory`, `mcp`, `http` Context Atlas live viewer, `cli` |
 
-## Quick start
+## Quick start (first-time install)
+
+### Option A: Let your agent install everything (recommended)
+
+Point your agent at [skills/install-context-atlas/SKILL.md](skills/install-context-atlas/SKILL.md) (or invoke `$install-context-atlas` once installed). It checks Node `>=24`, runs `npm install && npm run check`, installs the bundled skills, registers the `context-manager` MCP server via `t3_mcp_server_update`, and verifies live stdio startup.
+
+### Option B: Manual CLI install
 
 ```sh
 npm install
 npm run check
+npm run install:skills
 ```
+
+`npm run install:skills` links [skills/context-atlas/SKILL.md](skills/context-atlas/SKILL.md) and [skills/install-context-atlas/SKILL.md](skills/install-context-atlas/SKILL.md) into `~/.agents/skills/` and any detected `~/.claude/skills`, `~/.codex/skills`, and T3 Antigravity skill folders (pass `-- --copy` to copy instead of symlinking, or `-- --dry-run` to preview).
 
 Run against the bundled sample Context Atlas documents in `docs/context`:
 
