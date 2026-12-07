@@ -99,6 +99,14 @@ describe("check-boundaries", () => {
       },
       'adapter "http" must go through app instead of importing domain/t3-html-renderer.ts directly',
     ],
+    [
+      "http adapter bypassing app to import domain graph",
+      {
+        "adapters/http/h.ts": 'import { g } from "../../domain/graph.js";\nexport { g };\n',
+        "domain/graph.ts": "export const g = 1;\n",
+      },
+      'adapter "http" must go through app instead of importing domain/graph.ts directly',
+    ],
     ["unresolvable relative import", { "domain/a.ts": 'import "./missing.js";\n' }, "cannot resolve relative import"],
     ["file outside the layers", { "misc/x.ts": "export {};\n" }, "outside the known layers"],
   ])("fails on %s", (_name, files, message) => {

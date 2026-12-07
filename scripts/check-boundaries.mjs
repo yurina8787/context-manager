@@ -72,8 +72,8 @@ const RULES = {
 };
 
 const ADAPTER_FORBIDDEN_DOMAIN = {
-  http: new Set(["markdown.ts", "t3-html-renderer.ts", "search.ts"]),
-  mcp: new Set(["markdown.ts", "t3-html-renderer.ts", "search.ts"]),
+  http: new Set(["markdown.ts", "t3-html-renderer.ts", "search.ts", "graph.ts"]),
+  mcp: new Set(["markdown.ts", "t3-html-renderer.ts", "search.ts", "graph.ts"]),
 };
 
 function check() {

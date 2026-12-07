@@ -104,7 +104,7 @@ describe("scoring helpers", () => {
 describe("countFacets", () => {
   it("counts every category, status and tag deterministically", () => {
     expect(countFacets(corpus)).toEqual({
-      categories: { architecture: 2, decision: 0, guide: 1, reference: 0, note: 1 },
+      categories: { spec: 0, skill: 0, decision: 0, architecture: 2, guide: 1, reference: 0, note: 1 },
       statuses: { draft: 0, active: 3, archived: 1 },
       tags: [
         { tag: "adapters", count: 2 },

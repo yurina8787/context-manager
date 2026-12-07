@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  extractEntitiesFromMarkdown,
   extractToc,
+  extractWikiLinks,
   parseDocumentMarkdown,
   renderMarkdownToSafeHtml,
   serializeDocumentMarkdown,
 } from "../../src/domain/markdown.js";
 import { BODY_MAX_LENGTH } from "../../src/domain/types.js";
-import { makeDocument } from "../support/documents.js";
+import { documentId, makeDocument } from "../support/documents.js";
 
 describe("document markdown format", () => {
   it("round-trips every field, including quotes, colons and unicode", () => {
@@ -164,6 +166,48 @@ describe("renderMarkdownToSafeHtml", () => {
     );
   });
 
+  it("renders callout blockquotes for [!DECIDED], [!NOTE], [!WARNING], and 決定済み while escaping HTML", () => {
+    const decided = renderMarkdownToSafeHtml("> [!DECIDED]\n> Store one file per id `<id>.md`.\n");
+    const note = renderMarkdownToSafeHtml("> [!NOTE] Inline note text");
+    const warning = renderMarkdownToSafeHtml("> [!warning]\n> Watch out <script>alert(1)</script>");
+    const jpBold = renderMarkdownToSafeHtml("> **決定済み**\n> Use strict boundaries.");
+    const jpPlain = renderMarkdownToSafeHtml("> 決定済み: Zero runtime dependencies.");
+
+    expect(decided).toBe(
+      '<blockquote class="cm-callout cm-callout-decided">\n<p class="cm-callout-title">決定済み</p>\n<p>Store one file per id <code>&lt;id&gt;.md</code>.</p>\n</blockquote>',
+    );
+    expect(note).toBe(
+      '<blockquote class="cm-callout cm-callout-note">\n<p class="cm-callout-title">NOTE</p>\n<p>Inline note text</p>\n</blockquote>',
+    );
+    expect(warning).toContain('<blockquote class="cm-callout cm-callout-warning">');
+    expect(warning).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(warning).not.toContain("<script>");
+    expect(jpBold).toContain('<blockquote class="cm-callout cm-callout-decided">');
+    expect(jpBold).toContain("<p>Use strict boundaries.</p>");
+    expect(jpPlain).toContain('<blockquote class="cm-callout cm-callout-decided">');
+    expect(jpPlain).toContain("<p>Zero runtime dependencies.</p>");
+  });
+
+  it("renders valid wiki links and leaves invalid or unsafe targets escaped as plain text", () => {
+    const html = renderMarkdownToSafeHtml(
+      "See [[architecture]] and [[t3-code-integration|T3 連携 *ガイド*]] and [[valid-doc|<img src=x onerror=alert(1)>]].\n\n" +
+        "Bad: [[../etc/passwd]] [[javascript:alert(1)]] [[<script>alert(1)</script>]] [[Not Valid]]",
+    );
+
+    expect(html).toContain('<a href="?doc=architecture" class="cm-wikilink" data-cm-doc-link="architecture">architecture</a>');
+    expect(html).toContain(
+      '<a href="?doc=t3-code-integration" class="cm-wikilink" data-cm-doc-link="t3-code-integration">T3 連携 <em>ガイド</em></a>',
+    );
+    expect(html).toContain(
+      '<a href="?doc=valid-doc" class="cm-wikilink" data-cm-doc-link="valid-doc">&lt;img src=x onerror=alert(1)&gt;</a>',
+    );
+    expect(html).toContain("[[../etc/passwd]]");
+    expect(html).toContain("[[javascript:alert(1)]]");
+    expect(html).toContain("[[&lt;script&gt;alert(1)&lt;/script&gt;]]");
+    expect(html).toContain("[[Not Valid]]");
+    expect(html).not.toMatch(/<img|<script|<a[^>]+href="javascript:/i);
+  });
+
   it("renders tables with alignment and escaped pipes", () => {
     const html = renderMarkdownToSafeHtml("| Name | Value |\n|:-----|------:|\n| `a\\|b` | 1 |\n| short |");
 
@@ -285,6 +329,7 @@ describe("markdown resilience and linear-time parsing", () => {
       "*a ".repeat(20_000),
       "[a](".repeat(20_000),
       `${"[a](".repeat(20_000)})`,
+      `${"[[a ".repeat(20_000)}]]`,
       `# a${" ".repeat(40_000)}`,
       `| a | b |\n| --- | --- |${" ".repeat(40_000)}`,
     ];
@@ -296,5 +341,128 @@ describe("markdown resilience and linear-time parsing", () => {
       expect(html.length).toBeGreaterThan(0);
       expect(elapsedMs).toBeLessThan(500);
     }
+  });
+});
+
+describe("extractWikiLinks", () => {
+  it("extracts deduplicated wiki link targets while skipping code blocks, inline code, and escapes", () => {
+    const markdown = [
+      "# [[heading-link|Heading]]",
+      "",
+      "Body links [[alpha]], [[beta|Beta label]], [[alpha]] again, and [[missing-doc]].",
+      "",
+      "Inline code `[[ignored-inline]]` and escaped \\[[ignored-escaped]].",
+      "",
+      "```md",
+      "[[ignored-fence]]",
+      "```",
+      "",
+      "> Quote [[quoted-link]]",
+      "",
+      "| Col |",
+      "| --- |",
+      "| [[table-link]] |",
+    ].join("\n");
+
+    expect(extractWikiLinks(markdown)).toEqual([
+      "heading-link",
+      "alpha",
+      "beta",
+      "missing-doc",
+      "quoted-link",
+      "table-link",
+    ]);
+  });
+});
+
+describe("extractEntitiesFromMarkdown", () => {
+  it("parses single-entity, array, and wrapped er JSON blocks with strict validation", () => {
+    const markdown = [
+      "```er",
+      JSON.stringify({
+        name: "ContextDocument",
+        kind: "table",
+        logicalName: "コンテキスト文書",
+        summary: "Stored markdown doc",
+        fields: [
+          { name: "id", logicalName: "文書ID", type: "varchar(80)", key: "pk", nullable: false, description: "Primary id" },
+          { name: "file_id", type: "varchar(80)", key: "fk", references: "DocumentFile.id" },
+        ],
+        relations: [{ to: "DocumentFile", label: "persists_as", cardinality: "1:1" }],
+      }),
+      "```",
+      "",
+      "```er",
+      JSON.stringify({
+        entities: [
+          { name: "EventStream", kind: "stream", fields: [{ name: "seq", type: "bigint" }] },
+        ],
+      }),
+      "```",
+    ].join("\n");
+
+    const result = extractEntitiesFromMarkdown(markdown, documentId("doc-spec"));
+    expect(result.issues).toEqual([]);
+    expect(result.entities).toEqual([
+      {
+        name: "ContextDocument",
+        kind: "table",
+        logicalName: "コンテキスト文書",
+        summary: "Stored markdown doc",
+        docId: documentId("doc-spec"),
+        fields: [
+          { name: "id", logicalName: "文書ID", type: "varchar(80)", key: "pk", nullable: false, description: "Primary id" },
+          { name: "file_id", type: "varchar(80)", key: "fk", references: "DocumentFile.id" },
+        ],
+        relations: [{ to: "DocumentFile", label: "persists_as", cardinality: "1:1" }],
+      },
+      {
+        name: "EventStream",
+        kind: "stream",
+        docId: documentId("doc-spec"),
+        fields: [{ name: "seq", type: "bigint", key: "none" }],
+        relations: [],
+      },
+    ]);
+  });
+
+  it("never throws on malformed JSON or invalid fields and returns detailed validation issues", () => {
+    const markdown = [
+      "```er",
+      "{ invalid json",
+      "```",
+      "",
+      "```er",
+      JSON.stringify([
+        { name: "", kind: "bogus" },
+        {
+          name: "PartialEntity",
+          kind: "view",
+          fields: [
+            { name: "ok_col", type: "text", key: "pk" },
+            { name: 123, type: "", key: "invalid", nullable: "yes" },
+          ],
+          relations: [{ to: "", label: "" }, { to: "Other", label: "links" }],
+        },
+      ]),
+      "```",
+    ].join("\n");
+
+    const result = extractEntitiesFromMarkdown(markdown, documentId("broken-er"));
+    expect(result.entities).toHaveLength(1);
+    expect(result.entities[0]?.name).toBe("PartialEntity");
+    expect(result.entities[0]?.fields).toEqual([{ name: "ok_col", type: "text", key: "pk" }]);
+    expect(result.entities[0]?.relations).toEqual([{ to: "Other", label: "links" }]);
+    expect(result.issues.length).toBeGreaterThanOrEqual(6);
+    expect(result.issues.map((issue) => issue.path)).toEqual(
+      expect.arrayContaining([
+        "er[0]",
+        "er[1][0].name",
+        "er[1][0].kind",
+        "er[1][1].fields[1].name",
+        "er[1][1].fields[1].key",
+        "er[1][1].relations[0].to",
+      ]),
+    );
   });
 });

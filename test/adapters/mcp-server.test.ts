@@ -61,7 +61,7 @@ describe("MCP server", () => {
     expect(upsert.required).toEqual(["id"]);
     expect(upsert.additionalProperties).toBe(false);
     expect(upsert.properties.id?.pattern).toBe("^[a-z0-9]+(?:-[a-z0-9]+)*$");
-    expect(upsert.properties.category?.enum).toEqual(["architecture", "decision", "guide", "reference", "note"]);
+    expect(upsert.properties.category?.enum).toEqual(["spec", "skill", "decision", "architecture", "guide", "reference", "note"]);
     expect(byName.context_delete_document?.annotations?.destructiveHint).toBe(true);
     expect(byName.context_render_t3_view?.annotations?.readOnlyHint).toBe(true);
   });

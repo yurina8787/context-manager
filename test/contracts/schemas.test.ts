@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseDocumentId,
   parseDocumentQueryInput,
+  parseGetAtlasInput,
   parseRenderViewInput,
   parseTag,
   parseUpsertDocumentInput,
@@ -88,6 +89,11 @@ describe("parseUpsertDocumentInput", () => {
     );
   });
 
+  it("accepts spec and skill categories", () => {
+    expect(parseUpsertDocumentInput({ id: "my-spec", title: "Spec", category: "spec" }).ok).toBe(true);
+    expect(parseUpsertDocumentInput({ id: "my-skill", title: "Skill", category: "skill" }).ok).toBe(true);
+  });
+
   it("rejects non-object input", () => {
     expect(issuePaths(parseUpsertDocumentInput("nope"))).toEqual(["(root)"]);
   });
@@ -128,5 +134,33 @@ describe("parseRenderViewInput", () => {
 
   it("rejects an invalid selectedId", () => {
     expect(issuePaths(parseRenderViewInput({ selectedId: "../x" }))).toEqual(["selectedId"]);
+  });
+});
+
+describe("parseGetAtlasInput", () => {
+  it("maps query fields, selectedId, selectedEntity and title", () => {
+    expect(
+      parseGetAtlasInput({
+        query: " er ",
+        category: "spec",
+        selectedId: "context-spec",
+        selectedEntity: " ContextDocument ",
+        title: " Context Atlas ",
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        text: "er",
+        category: "spec",
+        selectedId: "context-spec",
+        selectedEntity: "ContextDocument",
+        title: "Context Atlas",
+      },
+    });
+  });
+
+  it("rejects empty or oversized selectedEntity", () => {
+    expect(issuePaths(parseGetAtlasInput({ selectedEntity: "   " }))).toEqual(["selectedEntity"]);
+    expect(issuePaths(parseGetAtlasInput({ selectedEntity: "x".repeat(121) }))).toEqual(["selectedEntity"]);
   });
 });

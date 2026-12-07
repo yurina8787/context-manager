@@ -1,12 +1,20 @@
 import { escapeHtml, sanitizeUrl } from "./html.js";
 import {
   type ContextDocument,
+  type DocumentId,
+  type EntityDefinition,
+  type EntityField,
+  type EntityKind,
+  type EntityRelation,
+  type FieldKeyKind,
   type HeadingDepth,
   type Result,
   type Tag,
   type TocEntry,
   type ValidationIssue,
   BODY_MAX_LENGTH,
+  ENTITY_KINDS,
+  FIELD_KEY_KINDS,
   SUMMARY_MAX_LENGTH,
   TAGS_MAX_COUNT,
   TITLE_MAX_LENGTH,
@@ -15,6 +23,8 @@ import {
   isDocumentCategory,
   isDocumentId,
   isDocumentStatus,
+  isEntityKind,
+  isFieldKeyKind,
   isIsoTimestamp,
   normalizeBody,
   normalizeTag,
@@ -262,9 +272,380 @@ export function extractToc(markdown: string): readonly TocEntry[] {
   return renderDocument(markdown, "").toc;
 }
 
+export function extractWikiLinks(markdown: string): readonly string[] {
+  const blocks = parseBlocks(toMarkdownLines(markdown), 0);
+  const found = new Set<string>();
+  const collectInline = (text: string): void => {
+    const memo = createInlineMemo(text);
+    let index = 0;
+    while (index < text.length) {
+      const char = text[index] ?? "";
+      if (char === "\\") {
+        index += 2;
+        continue;
+      }
+      if (char === "`") {
+        const run = runLength(text, index, "`");
+        const close = findBacktickClose(text, index + run, run, memo);
+        index = close === -1 ? index + run : close + run;
+        continue;
+      }
+      if (char === "[" && text[index + 1] === "[") {
+        const wiki = parseWikiLink(text, index, memo);
+        if (wiki !== undefined) {
+          if (wiki.rawTarget !== "") {
+            found.add(wiki.rawTarget);
+          }
+          index = wiki.end;
+          continue;
+        }
+      }
+      index += 1;
+    }
+  };
+  const visitBlocks = (list: readonly Block[]): void => {
+    for (const block of list) {
+      switch (block.type) {
+        case "heading":
+        case "paragraph":
+          collectInline(block.text);
+          break;
+        case "blockquote":
+          visitBlocks(block.blocks);
+          break;
+        case "list":
+          for (const item of block.items) {
+            visitBlocks(item.blocks);
+          }
+          break;
+        case "table":
+          for (const cell of block.header) {
+            collectInline(cell);
+          }
+          for (const row of block.rows) {
+            for (const cell of row) {
+              collectInline(cell);
+            }
+          }
+          break;
+        case "code":
+        case "rule":
+          break;
+      }
+    }
+  };
+  visitBlocks(blocks);
+  return [...found];
+}
+
+export interface ExtractedEntitiesResult {
+  readonly entities: readonly EntityDefinition[];
+  readonly issues: readonly ValidationIssue[];
+}
+
+const ENTITY_NAME_MAX_LENGTH = 120;
+const ENTITY_TEXT_MAX_LENGTH = 500;
+const ENTITY_MAX_FIELDS = 100;
+const ENTITY_MAX_RELATIONS = 100;
+
+export function extractEntitiesFromMarkdown(markdown: string, docId: DocumentId): ExtractedEntitiesResult {
+  const blocks = parseBlocks(toMarkdownLines(markdown), 0);
+  const erCodes: string[] = [];
+  const collectErBlocks = (list: readonly Block[]): void => {
+    for (const block of list) {
+      if (block.type === "code" && block.language.toLowerCase() === "er") {
+        erCodes.push(block.code);
+      } else if (block.type === "blockquote") {
+        collectErBlocks(block.blocks);
+      } else if (block.type === "list") {
+        for (const item of block.items) {
+          collectErBlocks(item.blocks);
+        }
+      }
+    }
+  };
+  collectErBlocks(blocks);
+
+  const entities: EntityDefinition[] = [];
+  const issues: ValidationIssue[] = [];
+
+  for (let blockIndex = 0; blockIndex < erCodes.length; blockIndex += 1) {
+    const code = erCodes[blockIndex] ?? "";
+    const blockPath = `er[${blockIndex}]`;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(code);
+    } catch (error) {
+      issues.push({
+        path: blockPath,
+        message: `Invalid JSON in er block: ${error instanceof Error ? error.message : String(error)}`,
+      });
+      continue;
+    }
+
+    let rawItems: readonly unknown[];
+    if (Array.isArray(parsed)) {
+      rawItems = parsed;
+    } else if (isPlainRecord(parsed) && "entities" in parsed) {
+      if (!Array.isArray(parsed.entities)) {
+        issues.push({ path: `${blockPath}.entities`, message: "Expected an array of entities." });
+        continue;
+      }
+      rawItems = parsed.entities;
+    } else if (isPlainRecord(parsed)) {
+      rawItems = [parsed];
+    } else {
+      issues.push({ path: blockPath, message: "Expected a JSON object or array of entity definitions." });
+      continue;
+    }
+
+    for (let itemIndex = 0; itemIndex < rawItems.length; itemIndex += 1) {
+      const itemPath = rawItems.length === 1 && !Array.isArray(parsed) ? blockPath : `${blockPath}[${itemIndex}]`;
+      const entity = parseEntityItem(rawItems[itemIndex], docId, itemPath, issues);
+      if (entity !== undefined) {
+        entities.push(entity);
+      }
+    }
+  }
+
+  return { entities, issues };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readOptionalText(
+  record: Record<string, unknown>,
+  key: string,
+  basePath: string,
+  maxLength: number,
+  issues: ValidationIssue[],
+): string | undefined {
+  if (!(key in record) || record[key] === undefined) {
+    return undefined;
+  }
+  const value = record[key];
+  if (typeof value !== "string") {
+    issues.push({ path: `${basePath}.${key}`, message: "Expected a string." });
+    return undefined;
+  }
+  const trimmed = collapseWhitespace(value);
+  if (trimmed.length > maxLength) {
+    issues.push({ path: `${basePath}.${key}`, message: `Must be at most ${maxLength} characters.` });
+    return undefined;
+  }
+  return trimmed === "" ? undefined : trimmed;
+}
+
+function parseEntityItem(
+  raw: unknown,
+  docId: DocumentId,
+  basePath: string,
+  issues: ValidationIssue[],
+): EntityDefinition | undefined {
+  if (!isPlainRecord(raw)) {
+    issues.push({ path: basePath, message: "Entity must be a JSON object." });
+    return undefined;
+  }
+
+  let fatal = false;
+  let name = "";
+  if (typeof raw.name !== "string" || collapseWhitespace(raw.name) === "") {
+    issues.push({ path: `${basePath}.name`, message: "Entity name must be a non-empty string." });
+    fatal = true;
+  } else {
+    name = collapseWhitespace(raw.name);
+    if (name.length > ENTITY_NAME_MAX_LENGTH) {
+      issues.push({ path: `${basePath}.name`, message: `Entity name must be at most ${ENTITY_NAME_MAX_LENGTH} characters.` });
+      fatal = true;
+    }
+  }
+
+  let kind: EntityKind = "table";
+  if ("kind" in raw && raw.kind !== undefined) {
+    if (typeof raw.kind !== "string" || !isEntityKind(raw.kind)) {
+      issues.push({ path: `${basePath}.kind`, message: `Expected one of: ${ENTITY_KINDS.join(", ")}.` });
+      fatal = true;
+    } else {
+      kind = raw.kind;
+    }
+  }
+
+  const logicalName = readOptionalText(raw, "logicalName", basePath, ENTITY_NAME_MAX_LENGTH, issues);
+  const summary = readOptionalText(raw, "summary", basePath, ENTITY_TEXT_MAX_LENGTH, issues);
+
+  const fields: EntityField[] = [];
+  if ("fields" in raw && raw.fields !== undefined) {
+    if (!Array.isArray(raw.fields)) {
+      issues.push({ path: `${basePath}.fields`, message: "Expected an array of fields." });
+      fatal = true;
+    } else if (raw.fields.length > ENTITY_MAX_FIELDS) {
+      issues.push({ path: `${basePath}.fields`, message: `At most ${ENTITY_MAX_FIELDS} fields are allowed.` });
+      fatal = true;
+    } else {
+      for (let i = 0; i < raw.fields.length; i += 1) {
+        const field = parseEntityField(raw.fields[i], `${basePath}.fields[${i}]`, issues);
+        if (field !== undefined) {
+          fields.push(field);
+        }
+      }
+    }
+  }
+
+  const relations: EntityRelation[] = [];
+  if ("relations" in raw && raw.relations !== undefined) {
+    if (!Array.isArray(raw.relations)) {
+      issues.push({ path: `${basePath}.relations`, message: "Expected an array of relations." });
+      fatal = true;
+    } else if (raw.relations.length > ENTITY_MAX_RELATIONS) {
+      issues.push({ path: `${basePath}.relations`, message: `At most ${ENTITY_MAX_RELATIONS} relations are allowed.` });
+      fatal = true;
+    } else {
+      for (let i = 0; i < raw.relations.length; i += 1) {
+        const relation = parseEntityRelation(raw.relations[i], `${basePath}.relations[${i}]`, issues);
+        if (relation !== undefined) {
+          relations.push(relation);
+        }
+      }
+    }
+  }
+
+  if (fatal) {
+    return undefined;
+  }
+
+  return {
+    name,
+    kind,
+    ...(logicalName !== undefined ? { logicalName } : {}),
+    ...(summary !== undefined ? { summary } : {}),
+    docId,
+    fields,
+    relations,
+  };
+}
+
+function parseEntityField(raw: unknown, basePath: string, issues: ValidationIssue[]): EntityField | undefined {
+  if (!isPlainRecord(raw)) {
+    issues.push({ path: basePath, message: "Field must be a JSON object." });
+    return undefined;
+  }
+  let valid = true;
+  let name = "";
+  if (typeof raw.name !== "string" || collapseWhitespace(raw.name) === "") {
+    issues.push({ path: `${basePath}.name`, message: "Field name must be a non-empty string." });
+    valid = false;
+  } else {
+    name = collapseWhitespace(raw.name);
+    if (name.length > ENTITY_NAME_MAX_LENGTH) {
+      issues.push({ path: `${basePath}.name`, message: `Field name must be at most ${ENTITY_NAME_MAX_LENGTH} characters.` });
+      valid = false;
+    }
+  }
+
+  let type = "";
+  if (typeof raw.type !== "string" || collapseWhitespace(raw.type) === "") {
+    issues.push({ path: `${basePath}.type`, message: "Field type must be a non-empty string." });
+    valid = false;
+  } else {
+    type = collapseWhitespace(raw.type);
+    if (type.length > ENTITY_NAME_MAX_LENGTH) {
+      issues.push({ path: `${basePath}.type`, message: `Field type must be at most ${ENTITY_NAME_MAX_LENGTH} characters.` });
+      valid = false;
+    }
+  }
+
+  let key: FieldKeyKind = "none";
+  if ("key" in raw && raw.key !== undefined) {
+    if (typeof raw.key !== "string" || !isFieldKeyKind(raw.key)) {
+      issues.push({ path: `${basePath}.key`, message: `Expected one of: ${FIELD_KEY_KINDS.join(", ")}.` });
+      valid = false;
+    } else {
+      key = raw.key;
+    }
+  }
+
+  let nullable: boolean | undefined;
+  if ("nullable" in raw && raw.nullable !== undefined) {
+    if (typeof raw.nullable !== "boolean") {
+      issues.push({ path: `${basePath}.nullable`, message: "Expected a boolean." });
+      valid = false;
+    } else {
+      nullable = raw.nullable;
+    }
+  }
+
+  const logicalName = readOptionalText(raw, "logicalName", basePath, ENTITY_NAME_MAX_LENGTH, issues);
+  const description = readOptionalText(raw, "description", basePath, ENTITY_TEXT_MAX_LENGTH, issues);
+  const references = readOptionalText(raw, "references", basePath, ENTITY_NAME_MAX_LENGTH, issues);
+
+  if (!valid) {
+    return undefined;
+  }
+
+  return {
+    name,
+    ...(logicalName !== undefined ? { logicalName } : {}),
+    type,
+    key,
+    ...(nullable !== undefined ? { nullable } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(references !== undefined ? { references } : {}),
+  };
+}
+
+function parseEntityRelation(raw: unknown, basePath: string, issues: ValidationIssue[]): EntityRelation | undefined {
+  if (!isPlainRecord(raw)) {
+    issues.push({ path: basePath, message: "Relation must be a JSON object." });
+    return undefined;
+  }
+  let valid = true;
+  let to = "";
+  if (typeof raw.to !== "string" || collapseWhitespace(raw.to) === "") {
+    issues.push({ path: `${basePath}.to`, message: "Relation target 'to' must be a non-empty string." });
+    valid = false;
+  } else {
+    to = collapseWhitespace(raw.to);
+    if (to.length > ENTITY_NAME_MAX_LENGTH) {
+      issues.push({ path: `${basePath}.to`, message: `Relation target must be at most ${ENTITY_NAME_MAX_LENGTH} characters.` });
+      valid = false;
+    }
+  }
+
+  let label = "";
+  if (typeof raw.label !== "string" || collapseWhitespace(raw.label) === "") {
+    issues.push({ path: `${basePath}.label`, message: "Relation label must be a non-empty string." });
+    valid = false;
+  } else {
+    label = collapseWhitespace(raw.label);
+    if (label.length > ENTITY_NAME_MAX_LENGTH) {
+      issues.push({ path: `${basePath}.label`, message: `Relation label must be at most ${ENTITY_NAME_MAX_LENGTH} characters.` });
+      valid = false;
+    }
+  }
+
+  const cardinality = readOptionalText(raw, "cardinality", basePath, 32, issues);
+  if (!valid) {
+    return undefined;
+  }
+  return {
+    to,
+    label,
+    ...(cardinality !== undefined ? { cardinality } : {}),
+  };
+}
+
+function toMarkdownLines(markdown: string): string[] {
+  return normalizeBody(markdown)
+    .split("\n")
+    .map((line) => line.replace(/^\t+/, (tabs) => "    ".repeat(tabs.length)));
+}
+
 const MAX_BLOCK_NESTING = 32;
 const MAX_INLINE_NESTING = 32;
 const MAX_URL_PARENS = 16;
+const MAX_WIKILINK_LENGTH = 320;
 
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const HEADING_OPEN = /^ {0,3}(#{1,6})[ \t]+(.+)$/;
@@ -279,9 +660,7 @@ interface RenderState {
 }
 
 function renderDocument(markdown: string, prefix: string): { html: string; toc: readonly TocEntry[] } {
-  const lines = normalizeBody(markdown)
-    .split("\n")
-    .map((line) => line.replace(/^\t+/, (tabs) => "    ".repeat(tabs.length)));
+  const lines = toMarkdownLines(markdown);
   const state: RenderState = { prefix, toc: [], anchors: new Set() };
   const html = renderBlocks(parseBlocks(lines, 0), state, false);
   return { html, toc: state.toc };
@@ -571,7 +950,7 @@ function renderBlock(block: Block, state: RenderState, tight: boolean): string {
       return `<pre><code${language}>${escapeHtml(block.code)}</code></pre>`;
     }
     case "blockquote":
-      return `<blockquote>\n${renderBlocks(block.blocks, state, false)}\n</blockquote>`;
+      return renderBlockquote(block.blocks, state);
     case "list": {
       const tag = block.ordered ? "ol" : "ul";
       const start = block.ordered && block.start !== 1 ? ` start="${block.start}"` : "";
@@ -600,9 +979,69 @@ function renderBlock(block: Block, state: RenderState, tight: boolean): string {
   }
 }
 
+function renderBlockquote(blocks: readonly Block[], state: RenderState): string {
+  const callout = parseCallout(blocks);
+  if (callout === undefined) {
+    return `<blockquote>\n${renderBlocks(blocks, state, false)}\n</blockquote>`;
+  }
+  const titleHtml = `<p class="cm-callout-title">${escapeHtml(callout.label)}</p>`;
+  const bodyHtml = callout.blocks.length === 0 ? "" : `\n${renderBlocks(callout.blocks, state, false)}`;
+  return `<blockquote class="cm-callout cm-callout-${callout.kind}">\n${titleHtml}${bodyHtml}\n</blockquote>`;
+}
+
+type CalloutKind = "decided" | "note" | "warning";
+
+const CALLOUT_TAG_PATTERN = /^\[!(DECIDED|NOTE|WARNING)\](?:[ \t]+(.*))?$/i;
+const CALLOUT_DECIDED_JP_PATTERN = /^(?:\*\*決定済み\*\*|決定済み)(?:[ \t]*[:：][ \t]*(.*))?$/;
+
+function parseCallout(blocks: readonly Block[]): { kind: CalloutKind; label: string; blocks: readonly Block[] } | undefined {
+  const first = blocks[0];
+  if (first === undefined || first.type !== "paragraph") {
+    return undefined;
+  }
+  const lines = first.text.split("\n");
+  const firstLine = (lines[0] ?? "").trim();
+  const restLines = lines.slice(1).join("\n").trim();
+
+  let kind: CalloutKind | undefined;
+  let label = "";
+  let inlineTail = "";
+
+  const tagMatch = CALLOUT_TAG_PATTERN.exec(firstLine);
+  if (tagMatch !== null) {
+    const rawKind = (tagMatch[1] ?? "").toLowerCase();
+    if (rawKind === "decided" || rawKind === "note" || rawKind === "warning") {
+      kind = rawKind;
+      label = rawKind === "decided" ? "決定済み" : rawKind === "note" ? "NOTE" : "WARNING";
+      inlineTail = (tagMatch[2] ?? "").trim();
+    }
+  } else {
+    const jpMatch = CALLOUT_DECIDED_JP_PATTERN.exec(firstLine);
+    if (jpMatch !== null) {
+      kind = "decided";
+      label = "決定済み";
+      inlineTail = (jpMatch[1] ?? "").trim();
+    }
+  }
+
+  if (kind === undefined) {
+    return undefined;
+  }
+
+  const remainingFirst = [inlineTail, restLines].filter((part) => part !== "").join("\n");
+  const nextBlocks: Block[] =
+    remainingFirst === ""
+      ? [...blocks.slice(1)]
+      : [{ type: "paragraph", text: remainingFirst }, ...blocks.slice(1)];
+
+  return { kind, label, blocks: nextBlocks };
+}
+
 function toPlainText(inline: string): string {
   return collapseWhitespace(
     inline
+      .replace(/\[\[([^\]|\n]+)\|([^\]\n]+)\]\]/g, "$2")
+      .replace(/\[\[([^\]\n]+)\]\]/g, "$1")
       .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
       .replace(/[`*~]/g, "")
       .replace(/\\(.)/g, "$1"),
@@ -643,6 +1082,7 @@ interface InlineMemo {
   readonly noBacktickFrom: Map<number, number>;
   readonly noEmphasisFrom: Map<string, number>;
   readonly lastCloseBracket: number;
+  readonly lastDoubleCloseBracket: number;
   readonly lastCloseParen: number;
 }
 
@@ -651,6 +1091,7 @@ function createInlineMemo(text: string): InlineMemo {
     noBacktickFrom: new Map(),
     noEmphasisFrom: new Map(),
     lastCloseBracket: text.lastIndexOf("]"),
+    lastDoubleCloseBracket: text.lastIndexOf("]]"),
     lastCloseParen: text.lastIndexOf(")"),
   };
 }
@@ -694,6 +1135,21 @@ function renderInline(text: string, allowLinks: boolean, depth = 0): string {
       html += escapeHtml("`".repeat(run));
       index += run;
       continue;
+    }
+
+    if (allowLinks && char === "[" && text[index + 1] === "[") {
+      const wiki = parseWikiLink(text, index, memo);
+      if (wiki !== undefined) {
+        if (isDocumentId(wiki.rawTarget)) {
+          const escapedId = escapeHtml(wiki.rawTarget);
+          const label = wiki.rawLabel !== "" ? renderInline(wiki.rawLabel, false, depth + 1) : escapedId;
+          html += `<a href="?doc=${escapedId}" class="cm-wikilink" data-cm-doc-link="${escapedId}">${label}</a>`;
+        } else {
+          html += escapeHtml(wiki.rawFull);
+        }
+        index = wiki.end;
+        continue;
+      }
     }
 
     if (allowLinks && (char === "[" || (char === "!" && text[index + 1] === "["))) {
@@ -771,6 +1227,36 @@ function findBacktickClose(text: string, from: number, run: number, memo?: Inlin
   }
   memo?.noBacktickFrom.set(run, from);
   return -1;
+}
+
+function parseWikiLink(
+  text: string,
+  open: number,
+  memo: InlineMemo,
+): { rawTarget: string; rawLabel: string; rawFull: string; end: number } | undefined {
+  if (open + 2 >= memo.lastDoubleCloseBracket) {
+    return undefined;
+  }
+  const limit = Math.min(text.length - 1, open + 2 + MAX_WIKILINK_LENGTH);
+  let cursor = open + 2;
+  while (cursor < limit) {
+    const char = text[cursor];
+    if (char === "\n" || char === "[") {
+      return undefined;
+    }
+    if (char === "]") {
+      if (text[cursor + 1] === "]") {
+        const raw = text.slice(open + 2, cursor);
+        const pipe = raw.indexOf("|");
+        const rawTarget = (pipe === -1 ? raw : raw.slice(0, pipe)).trim();
+        const rawLabel = pipe === -1 ? "" : raw.slice(pipe + 1).trim();
+        return { rawTarget, rawLabel, rawFull: text.slice(open, cursor + 2), end: cursor + 2 };
+      }
+      return undefined;
+    }
+    cursor += 1;
+  }
+  return undefined;
 }
 
 function renderLink(labelMarkdown: string, rawUrl: string, depth: number): string {

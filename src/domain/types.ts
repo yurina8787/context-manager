@@ -17,8 +17,95 @@ export const BODY_MAX_LENGTH = 1_000_000;
 export const DOCUMENT_STATUSES = ["draft", "active", "archived"] as const;
 export type DocumentStatus = (typeof DOCUMENT_STATUSES)[number];
 
-export const DOCUMENT_CATEGORIES = ["architecture", "decision", "guide", "reference", "note"] as const;
+export const DOCUMENT_CATEGORIES = ["spec", "skill", "decision", "architecture", "guide", "reference", "note"] as const;
 export type DocumentCategory = (typeof DOCUMENT_CATEGORIES)[number];
+
+export const ENTITY_KINDS = ["table", "stream", "view", "service"] as const;
+export type EntityKind = (typeof ENTITY_KINDS)[number];
+
+export const FIELD_KEY_KINDS = ["pk", "fk", "none"] as const;
+export type FieldKeyKind = (typeof FIELD_KEY_KINDS)[number];
+
+export interface EntityField {
+  readonly name: string;
+  readonly logicalName?: string;
+  readonly type: string;
+  readonly key: FieldKeyKind;
+  readonly nullable?: boolean;
+  readonly description?: string;
+  readonly references?: string;
+}
+
+export interface EntityRelation {
+  readonly to: string;
+  readonly label: string;
+  readonly cardinality?: string;
+}
+
+export interface EntityDefinition {
+  readonly name: string;
+  readonly kind: EntityKind;
+  readonly logicalName?: string;
+  readonly summary?: string;
+  readonly docId: DocumentId;
+  readonly fields: readonly EntityField[];
+  readonly relations: readonly EntityRelation[];
+}
+
+export interface PositionedEntity extends EntityDefinition {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly layer: number;
+}
+
+export interface AtlasEdge {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly label: string;
+  readonly cardinality?: string;
+  readonly broken: boolean;
+  readonly fromDocId: DocumentId;
+  readonly toDocId?: DocumentId;
+}
+
+export type BacklinkReason = "wiki_link" | "er_relation";
+
+export interface BacklinkEntry {
+  readonly sourceDocId: DocumentId;
+  readonly sourceTitle: string;
+  readonly reason: BacklinkReason;
+  readonly detail: string;
+}
+
+export type AtlasDiagnosticKind =
+  | "orphan_document"
+  | "broken_wiki_link"
+  | "broken_relation"
+  | "invalid_filename"
+  | "invalid_document";
+
+export type AtlasDiagnosticSeverity = "warning" | "error";
+
+export interface AtlasDiagnostic {
+  readonly kind: AtlasDiagnosticKind;
+  readonly severity: AtlasDiagnosticSeverity;
+  readonly message: string;
+  readonly docId?: DocumentId;
+  readonly file?: string;
+  readonly target?: string;
+}
+
+export interface ContextAtlas {
+  readonly entities: readonly PositionedEntity[];
+  readonly edges: readonly AtlasEdge[];
+  readonly backlinksByDoc: Readonly<Record<string, readonly BacklinkEntry[]>>;
+  readonly connectedDocIds: readonly DocumentId[];
+  readonly diagnostics: readonly AtlasDiagnostic[];
+  readonly canvas: { readonly width: number; readonly height: number };
+}
 
 export interface ValidationIssue {
   readonly path: string;
@@ -120,6 +207,14 @@ export function isDocumentStatus(value: string): value is DocumentStatus {
 
 export function isDocumentCategory(value: string): value is DocumentCategory {
   return (DOCUMENT_CATEGORIES as readonly string[]).includes(value);
+}
+
+export function isEntityKind(value: string): value is EntityKind {
+  return (ENTITY_KINDS as readonly string[]).includes(value);
+}
+
+export function isFieldKeyKind(value: string): value is FieldKeyKind {
+  return (FIELD_KEY_KINDS as readonly string[]).includes(value);
 }
 
 export function isIsoTimestamp(value: string): boolean {

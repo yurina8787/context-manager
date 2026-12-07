@@ -108,9 +108,28 @@ export const RenderViewInputSchema = z.strictObject({
 });
 export type RenderViewInput = z.output<typeof RenderViewInputSchema>;
 
+export const EntityNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .describe("ER entity name, e.g. 'ContextDocument'.");
+
+export const GetAtlasInputSchema = z.strictObject({
+  ...queryFields,
+  selectedId: DocumentIdSchema.optional().describe("Document shown first; defaults to the top result."),
+  selectedEntity: EntityNameSchema.optional().describe("ER entity to highlight and focus by default."),
+  title: z.string().trim().min(1).max(TITLE_MAX_LENGTH).optional().describe("Title for the atlas view."),
+});
+export type GetAtlasInput = z.output<typeof GetAtlasInputSchema>;
+
 export interface RenderViewRequest extends DocumentQuery {
   readonly selectedId?: DocumentId;
   readonly title?: string;
+}
+
+export interface AtlasRequest extends RenderViewRequest {
+  readonly selectedEntity?: string;
 }
 
 export function parseDocumentId(input: unknown): Result<DocumentId> {
@@ -135,6 +154,11 @@ export function parseRenderViewInput(input: unknown): Result<RenderViewRequest> 
   return parsed.ok ? ok(toRenderViewRequest(parsed.value)) : parsed;
 }
 
+export function parseGetAtlasInput(input: unknown): Result<AtlasRequest> {
+  const parsed = parseWith(GetAtlasInputSchema, input ?? {}, "Invalid atlas input.");
+  return parsed.ok ? ok(toAtlasRequest(parsed.value)) : parsed;
+}
+
 export function toDocumentQuery(input: DocumentQueryInput): DocumentQuery {
   const text = input.query?.trim();
   return {
@@ -151,6 +175,13 @@ export function toRenderViewRequest(input: RenderViewInput): RenderViewRequest {
     ...toDocumentQuery(input),
     ...(input.selectedId !== undefined ? { selectedId: input.selectedId } : {}),
     ...(input.title !== undefined ? { title: input.title } : {}),
+  };
+}
+
+export function toAtlasRequest(input: GetAtlasInput): AtlasRequest {
+  return {
+    ...toRenderViewRequest(input),
+    ...(input.selectedEntity !== undefined ? { selectedEntity: input.selectedEntity } : {}),
   };
 }
 
