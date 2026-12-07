@@ -90,9 +90,10 @@ export function renderViewerPage(input: ViewerPageInput): string {
     "</head>",
     "<body>",
     `<div class="atlas-app" data-cm-root data-atlas-root data-atlas-mode="${mode}" data-atlas-tab="${tab}">`,
-    renderTopBar(input.title, input.docsDir),
+    renderTopBar(input.title, input.docsDir, payload.snapshot.documents.length),
     `<div data-viewer-alert>${alerts}</div>`,
     '<div class="atlas-workspace">',
+    '<div class="atlas-drawer-backdrop" data-atlas-close-drawer hidden></div>',
     renderLeftPane(payload.snapshot, activeDoc),
     renderCenterPane(payload.snapshot, mode, activeEntity),
     renderRightPane(payload.snapshot, activeDoc, activeEntity, tab),
@@ -151,10 +152,11 @@ function resolveActiveEntity(
   return snapshot.atlas.entities[0];
 }
 
-function renderTopBar(title: string, docsDir: string): string {
+function renderTopBar(title: string, docsDir: string, docCount: number): string {
   return [
     '<header class="atlas-topbar">',
     '<div class="atlas-brand">',
+    `<button type="button" class="atlas-btn atlas-drawer-toggle" data-atlas-toggle-drawer aria-expanded="false" aria-label="索引を開く">索引 (${docCount})</button>`,
     '<span class="atlas-logo" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4M17.5 10v4M6.5 10v7.5h7.5"/></svg></span>',
     `<strong class="atlas-brand-title">${escapeHtml(title)}</strong>`,
     `<span class="atlas-dir" title="${escapeHtml(docsDir)}">${escapeHtml(docsDir)}</span>`,
@@ -164,7 +166,7 @@ function renderTopBar(title: string, docsDir: string): string {
     "</div>",
     '<div class="atlas-topbar-actions">',
     '<button type="button" class="atlas-btn atlas-btn-primary" data-atlas-open-modal>+ 仕様を追加</button>',
-    '<button type="button" class="atlas-btn" data-atlas-refresh aria-label="再読み込み">更新</button>',
+    '<button type="button" class="atlas-btn atlas-refresh-btn" data-atlas-refresh aria-label="再読み込み">更新</button>',
     '<button type="button" class="atlas-btn" data-viewer-theme aria-label="テーマ切替">Light</button>',
     '<span class="atlas-live" data-viewer-live data-state="off">接続中…</span>',
     "</div>",
@@ -285,7 +287,8 @@ function renderCenterPane(
     "</div>",
     '<div class="atlas-canvas-controls">',
     `<div class="atlas-segmented" role="group" aria-label="ER表示モード">${modeBtn("context", "コンテキスト")}${modeBtn("logical", "論理")}${modeBtn("physical", "物理")}</div>`,
-    '<button type="button" class="atlas-btn atlas-btn-sm" data-atlas-reset-layout>レイアウト初期化</button>',
+    '<button type="button" class="atlas-btn atlas-btn-sm" data-atlas-toggle-fit aria-pressed="false">全体</button>',
+    '<button type="button" class="atlas-btn atlas-btn-sm" data-atlas-reset-layout>初期化</button>',
     "</div>",
     "</div>",
     `<div class="atlas-canvas-viewport" data-atlas-canvas>${canvasBody}</div>`,
@@ -975,15 +978,38 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .atlas-field textarea { font-family: var(--font-mono); font-size: 12.5px; resize: vertical; }
 .atlas-modal-error { padding: 8px 10px; border-radius: 7px; background: var(--rose-soft); border: 1px solid var(--rose); color: var(--rose); font-size: 12.5px; }
 .atlas-modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; border-top: 1px solid var(--border); }
+.atlas-drawer-toggle { display: none; }
+.atlas-drawer-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); z-index: 25; }
+.atlas-stage-shell { position: relative; }
 @media (max-width: 1120px) {
-  .atlas-workspace { grid-template-columns: 220px minmax(0, 1fr) 340px; }
+  .atlas-workspace { grid-template-columns: 224px minmax(0, 1fr) 340px; }
   .atlas-dock-body { grid-template-columns: minmax(0, 1fr); }
 }
-@media (max-width: 860px) {
-  .atlas-app { height: auto; overflow: visible; }
-  .atlas-workspace { grid-template-columns: minmax(0, 1fr); }
-  .atlas-sidebar, .atlas-detail { border: 0; border-top: 1px solid var(--border); }
-  .atlas-canvas-viewport { min-height: 320px; }
+@media (max-width: 1040px) {
+  .atlas-app { height: 100vh; min-height: 480px; overflow: hidden; }
+  .atlas-topbar { flex-wrap: wrap; gap: 6px 8px; padding: 8px 10px; }
+  .atlas-brand { gap: 6px; margin-right: auto; }
+  .atlas-dir, .atlas-refresh-btn { display: none; }
+  .atlas-drawer-toggle { display: inline-flex; align-items: center; padding: 4px 8px; font-size: 12px; }
+  .atlas-search-wrap { order: 3; flex: 1 0 100%; max-width: none; margin: 0; }
+  .atlas-search { padding: 5px 10px; font-size: 12.5px; }
+  .atlas-topbar-actions { gap: 6px; }
+  .atlas-topbar-actions .atlas-btn { padding: 4px 8px; font-size: 12px; }
+  .atlas-live { padding: 3px 7px; font-size: 11px; }
+  .atlas-workspace { position: relative; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(230px, 44%) minmax(0, 1fr); }
+  .atlas-sidebar { position: fixed; top: 0; bottom: 0; left: 0; width: min(300px, 84vw); z-index: 30; transform: translateX(-105%); transition: transform 160ms ease; border-right: 1px solid var(--border-strong); box-shadow: 12px 0 36px rgba(0, 0, 0, 0.45); }
+  .atlas-app.is-drawer-open .atlas-sidebar { transform: translateX(0); }
+  .atlas-canvas-pane { border-bottom: 1px solid var(--border); overflow: hidden; }
+  .atlas-pane-head { padding: 6px 10px; gap: 6px; }
+  .atlas-hint { display: none; }
+  .atlas-canvas-viewport { min-height: 0; }
+  .atlas-hover-dock { display: none; position: absolute; left: 8px; right: 8px; bottom: 8px; max-height: 68%; overflow-y: auto; z-index: 15; border: 1px solid var(--accent); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); padding: 10px 12px; }
+  .atlas-hover-dock[data-hovering="true"] { display: block; }
+  .atlas-detail { border-left: 0; min-height: 0; }
+  .atlas-detail-head { padding: 8px 10px; }
+  .atlas-tabs { padding: 0 10px; }
+  .atlas-detail-body { padding: 10px 12px; }
+  .atlas-detail-foot { padding: 6px 10px; }
   .atlas-form-grid { grid-template-columns: minmax(0, 1fr); }
 }
 `.trim();
@@ -1057,6 +1083,9 @@ const ATLAS_SCRIPT = `
     rawMode: false,
     positions: new Map(),
     modalEditId: null,
+    drawerOpen: false,
+    fitZoom: typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth <= 1040 : false,
+    zoomScale: 1,
   };
 
   const getDocItem = (id) => snapshot.documents.find((item) => item.document.id === id) || null;
@@ -1358,7 +1387,51 @@ const ATLAS_SCRIPT = `
     if (dock) {
       const dockEntity = (hovered ? getEntity(hovered) : null) || (state.selectedEntity ? getEntity(state.selectedEntity) : null) || getEntityForDoc(activePreviewDocId());
       dock.setAttribute("data-atlas-dock-entity", dockEntity ? dockEntity.name : "");
+      dock.setAttribute("data-hovering", hovered ? "true" : "false");
       dock.innerHTML = renderDockHtml(dockEntity, Boolean(hovered));
+    }
+  };
+
+  const applyDrawerUi = () => {
+    const app = document.querySelector("[data-atlas-root]");
+    const backdrop = document.querySelector("[data-atlas-close-drawer]");
+    const toggle = document.querySelector("[data-atlas-toggle-drawer]");
+    toggleClass(app, "is-drawer-open", state.drawerOpen);
+    if (backdrop) backdrop.hidden = !state.drawerOpen;
+    if (toggle) {
+      toggle.setAttribute("aria-expanded", String(state.drawerOpen));
+      toggle.textContent = "索引 (" + snapshot.documents.length + ")";
+    }
+  };
+
+  const applyCanvasFit = () => {
+    const viewport = document.querySelector("[data-atlas-canvas]");
+    const stage = document.querySelector("[data-atlas-stage]");
+    const fitBtn = document.querySelector("[data-atlas-toggle-fit]");
+    if (fitBtn) {
+      fitBtn.setAttribute("aria-pressed", String(state.fitZoom));
+      toggleClass(fitBtn, "atlas-btn-accent", state.fitZoom);
+      fitBtn.textContent = state.fitZoom ? "100%" : "全体";
+    }
+    if (!viewport || !stage) return;
+    const cw = snapshot.atlas.canvas.width || 680;
+    const ch = snapshot.atlas.canvas.height || 400;
+    const vw = viewport.clientWidth || 0;
+    const vh = viewport.clientHeight || 0;
+    if (state.fitZoom && vw > 0 && vh > 0) {
+      const scale = Math.max(0.35, Math.min(1, (vw - 12) / cw, (vh - 12) / ch));
+      state.zoomScale = scale;
+      stage.style.transformOrigin = "top left";
+      stage.style.transform = "scale(" + scale.toFixed(4) + ")";
+      stage.style.width = cw + "px";
+      stage.style.height = ch + "px";
+      stage.style.marginBottom = Math.round(ch * (scale - 1)) + "px";
+      stage.style.marginRight = Math.round(cw * (scale - 1)) + "px";
+    } else {
+      state.zoomScale = 1;
+      stage.style.transform = "";
+      stage.style.marginBottom = "";
+      stage.style.marginRight = "";
     }
   };
 
@@ -1533,9 +1606,11 @@ const ATLAS_SCRIPT = `
   };
 
   const applyAll = () => {
+    applyDrawerUi();
     applyLeftPane();
     applyHoverAndCanvasHighlight();
     applyRightPane();
+    applyCanvasFit();
   };
 
   const selectDoc = (docId, options) => {
@@ -1545,6 +1620,7 @@ const ATLAS_SCRIPT = `
     if (options && options.entity !== undefined) state.selectedEntity = options.entity;
     else state.selectedEntity = linked ? linked.name : null;
     state.pinned = true;
+    state.drawerOpen = false;
     if (options && options.tab) state.tab = options.tab;
     applyAll();
     syncUrl();
@@ -1692,9 +1768,10 @@ const ATLAS_SCRIPT = `
   });
   document.addEventListener("pointermove", (event) => {
     if (!drag) return;
-    const dx = event.clientX - drag.startX;
-    const dy = event.clientY - drag.startY;
-    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+    const scale = state.zoomScale || 1;
+    const dx = (event.clientX - drag.startX) / scale;
+    const dy = (event.clientY - drag.startY) / scale;
+    if (!drag.moved && Math.abs(event.clientX - drag.startX) + Math.abs(event.clientY - drag.startY) < 4) return;
     drag.moved = true;
     const nextX = Math.max(12, Math.round(drag.origX + dx));
     const nextY = Math.max(12, Math.round(drag.origY + dy));
@@ -1731,9 +1808,12 @@ const ATLAS_SCRIPT = `
   });
   document.addEventListener("mouseout", (event) => {
     const node = closest(event.target, "[data-atlas-entity]");
-    if (!node) return;
-    const related = closest(event.relatedTarget, "[data-atlas-entity]");
-    if (related === node) return;
+    const dock = closest(event.target, "[data-atlas-hover-dock]");
+    if (!node && !dock) return;
+    const relatedNode = closest(event.relatedTarget, "[data-atlas-entity]");
+    const relatedDock = closest(event.relatedTarget, "[data-atlas-hover-dock]");
+    if ((node && relatedNode === node) || relatedDock) return;
+    if (dock && relatedNode) return;
     state.hoveredEntity = null;
     applyHoverAndCanvasHighlight();
     applyLeftPane();
@@ -1781,6 +1861,24 @@ const ATLAS_SCRIPT = `
     const indexBtn = closest(event.target, "[data-cm-select]");
     if (indexBtn) {
       selectDoc(indexBtn.getAttribute("data-cm-select"));
+      return;
+    }
+    const drawerToggle = closest(event.target, "[data-atlas-toggle-drawer]");
+    if (drawerToggle) {
+      state.drawerOpen = !state.drawerOpen;
+      applyDrawerUi();
+      return;
+    }
+    const drawerClose = closest(event.target, "[data-atlas-close-drawer]");
+    if (drawerClose) {
+      state.drawerOpen = false;
+      applyDrawerUi();
+      return;
+    }
+    const fitBtn = closest(event.target, "[data-atlas-toggle-fit]");
+    if (fitBtn) {
+      state.fitZoom = !state.fitZoom;
+      applyCanvasFit();
       return;
     }
     const scopeBtn = closest(event.target, "[data-atlas-scope]");
@@ -1938,7 +2036,10 @@ const ATLAS_SCRIPT = `
   applyModeUi();
   applyAll();
   stampUpdated();
-  if (state.selectedEntity) {
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("resize", applyCanvasFit);
+  }
+  if (!state.fitZoom && state.selectedEntity) {
     const initialNode = Array.from(document.querySelectorAll("[data-atlas-entity]")).find(
       (el) => el.getAttribute("data-atlas-entity") === state.selectedEntity,
     );
