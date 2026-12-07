@@ -205,6 +205,7 @@ const T3_DOCUMENTS_CSS = `
 .cm-body .md-table { overflow-x: auto; }
 .cm-body table { border-collapse: collapse; font-size: 13px; }
 .cm-body th, .cm-body td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; }
+.cm-body td code { white-space: nowrap; }
 .cm-body th { background: var(--secondary); color: var(--secondary-foreground); font-weight: 600; }
 .cm-body input[type="checkbox"] { margin: 0 0.35em 0 0; vertical-align: middle; }
 @media (max-width: 559px) {

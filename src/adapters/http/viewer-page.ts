@@ -4,7 +4,6 @@ import type { DomainError } from "../../domain/types.js";
 export interface ViewerPageInput {
   readonly title: string;
   readonly docsDir: string;
-  /** Output of `renderT3DocumentsFragment`. */
   readonly fragment: string;
   readonly error?: DomainError;
 }

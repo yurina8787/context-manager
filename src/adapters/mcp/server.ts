@@ -89,7 +89,6 @@ export function createMcpServer(service: ContextService): McpServer {
   return server;
 }
 
-/** Serves the tools over stdin/stdout until the client disconnects. */
 export async function serveMcpOverStdio(service: ContextService): Promise<McpServer> {
   const server = createMcpServer(service);
   await server.connect(new StdioServerTransport());

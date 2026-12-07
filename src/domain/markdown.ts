@@ -21,10 +21,6 @@ import {
   validationError,
 } from "./types.js";
 
-// ---------------------------------------------------------------------------
-// Frontmatter document format
-// ---------------------------------------------------------------------------
-
 const FRONTMATTER_KEYS = ["id", "title", "summary", "category", "status", "tags", "createdAt", "updatedAt"] as const;
 type FrontmatterKey = (typeof FRONTMATTER_KEYS)[number];
 type FrontmatterValue = string | readonly string[];
@@ -227,10 +223,6 @@ function readTags(value: FrontmatterValue | undefined, issues: ValidationIssue[]
   }
   return tags;
 }
-
-// ---------------------------------------------------------------------------
-// Markdown → safe HTML
-// ---------------------------------------------------------------------------
 
 type Align = "left" | "center" | "right" | "none";
 type TaskState = "none" | "open" | "done";
@@ -572,10 +564,6 @@ function allocateAnchor(state: RenderState, text: string): string {
   state.anchors.set(base, seen + 1);
   return seen === 0 ? base : `${base}-${seen}`;
 }
-
-// ---------------------------------------------------------------------------
-// Inline Markdown
-// ---------------------------------------------------------------------------
 
 const ESCAPABLE = new Set("\\`*_{}[]()#+-.!|~<>\"'");
 const HARD_BREAK = / {2,}\n/y;
