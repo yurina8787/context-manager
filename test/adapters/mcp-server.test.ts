@@ -1,0 +1,148 @@
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { FileDocumentRepository } from "../../src/adapters/fs/file-document-repository.js";
+import { createMcpServer } from "../../src/adapters/mcp/server.js";
+import { ContextService } from "../../src/app/context-service.js";
+import { FakeClock } from "../support/clock.js";
+import { makeTempDir } from "../support/temp-dir.js";
+
+const clients: Client[] = [];
+
+afterEach(async () => {
+  await Promise.all(clients.splice(0).map((client) => client.close()));
+});
+
+async function connect() {
+  const docsDir = makeTempDir();
+  const service = new ContextService({ repository: new FileDocumentRepository(docsDir), clock: new FakeClock() });
+  const server = createMcpServer(service);
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  clients.push(client);
+  return { client, docsDir };
+}
+
+async function call(client: Client, name: string, args: Record<string, unknown>) {
+  const result = await client.callTool({ name, arguments: args });
+  const content = result.content as Array<{ type: string; text: string }>;
+  const text = content[0]?.text ?? "";
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = undefined;
+  }
+  return { isError: result.isError === true, text, json: json as Record<string, any> };
+}
+
+describe("MCP server", () => {
+  it("advertises the five tools with JSON schemas derived from the contracts", async () => {
+    const { client } = await connect();
+
+    const { tools } = await client.listTools();
+    const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+
+    expect(Object.keys(byName).sort()).toEqual([
+      "context_delete_document",
+      "context_get_document",
+      "context_list_documents",
+      "context_render_t3_view",
+      "context_upsert_document",
+    ]);
+    const upsert = byName.context_upsert_document?.inputSchema as unknown as {
+      properties: Record<string, { pattern?: string; enum?: string[] }>;
+      required: string[];
+      additionalProperties: boolean;
+    };
+    expect(upsert.required).toEqual(["id"]);
+    expect(upsert.additionalProperties).toBe(false);
+    expect(upsert.properties.id?.pattern).toBe("^[a-z0-9]+(?:-[a-z0-9]+)*$");
+    expect(upsert.properties.category?.enum).toEqual(["architecture", "decision", "guide", "reference", "note"]);
+    expect(byName.context_delete_document?.annotations?.destructiveHint).toBe(true);
+    expect(byName.context_render_t3_view?.annotations?.readOnlyHint).toBe(true);
+  });
+
+  it("upserts, reads, lists and deletes documents with real effects on disk", async () => {
+    const { client, docsDir } = await connect();
+    const file = path.join(docsDir, "mcp-notes.md");
+
+    const created = await call(client, "context_upsert_document", {
+      id: "mcp-notes",
+      title: "MCP notes",
+      category: "reference",
+      tags: ["MCP"],
+      body: "## Tools\n\nFive of them.",
+    });
+    expect(created.isError).toBe(false);
+    expect(created.json).toMatchObject({ change: "created", document: { id: "mcp-notes", tags: ["mcp"] } });
+    expect(readFileSync(file, "utf8")).toContain('title: "MCP notes"');
+
+    const repeated = await call(client, "context_upsert_document", { id: "mcp-notes", title: "MCP notes" });
+    expect(repeated.json.change).toBe("unchanged");
+
+    const fetched = await call(client, "context_get_document", { id: "mcp-notes" });
+    expect(fetched.json).toMatchObject({ id: "mcp-notes", body: "## Tools\n\nFive of them.", category: "reference" });
+
+    const listed = await call(client, "context_list_documents", { query: "five" });
+    expect(listed.json.total).toBe(1);
+    expect(listed.json.items[0]).toMatchObject({ id: "mcp-notes", title: "MCP notes" });
+    expect(listed.json.items[0]).not.toHaveProperty("body");
+
+    const deleted = await call(client, "context_delete_document", { id: "mcp-notes" });
+    expect(deleted.json).toEqual({ id: "mcp-notes" });
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("returns domain errors as structured isError results", async () => {
+    const { client } = await connect();
+    await call(client, "context_upsert_document", { id: "guarded", title: "Guarded" });
+
+    const missing = await call(client, "context_get_document", { id: "missing" });
+    const conflict = await call(client, "context_upsert_document", {
+      id: "guarded",
+      title: "Changed",
+      expectedUpdatedAt: "2020-01-01T00:00:00.000Z",
+    });
+    const untitled = await call(client, "context_upsert_document", { id: "untitled" });
+
+    expect(missing).toMatchObject({ isError: true, json: { error: { kind: "not_found", id: "missing" } } });
+    expect(conflict).toMatchObject({ isError: true, json: { error: { kind: "conflict", id: "guarded" } } });
+    expect(untitled).toMatchObject({ isError: true, json: { error: { kind: "validation_error", issues: [{ path: "title" }] } } });
+  });
+
+  it("rejects malformed arguments before they reach the service", async () => {
+    const { client, docsDir } = await connect();
+
+    const traversal = await call(client, "context_get_document", { id: "../../etc/passwd" });
+    const badCategory = await call(client, "context_upsert_document", { id: "x", title: "X", category: "misc" });
+    const unknownField = await call(client, "context_list_documents", { bogus: 1 });
+
+    for (const result of [traversal, badCategory, unknownField]) {
+      expect(result.isError).toBe(true);
+      expect(result.text).toMatch(/validation/i);
+    }
+    expect(badCategory.text).toContain("category");
+    expect(existsSync(path.join(docsDir, "x.md"))).toBe(false);
+  });
+
+  it("renders a T3 view whose html is ready for html_render", async () => {
+    const { client } = await connect();
+    await call(client, "context_upsert_document", { id: "alpha", title: "Alpha", body: "# A\n\n## B" });
+    await call(client, "context_upsert_document", { id: "beta", title: "Beta <script>", category: "decision" });
+
+    const view = await call(client, "context_render_t3_view", { selectedId: "beta", title: "Project context" });
+
+    expect(view.isError).toBe(false);
+    expect(Object.keys(view.json).sort()).toEqual(["documentCount", "html", "selectedId", "title"]);
+    expect(view.json).toMatchObject({ title: "Project context", documentCount: 2, selectedId: "beta" });
+    const html = view.json.html as string;
+    expect(html.startsWith("<!doctype html>")).toBe(true);
+    expect(html).toContain("Beta &lt;script&gt;");
+    expect(html).toContain('<h1 id="alpha--a">A</h1>');
+    expect(html).not.toMatch(/\dd?vh\b|height:\s*100%/);
+  });
+});
