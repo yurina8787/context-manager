@@ -40,7 +40,7 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
 }
 
 describe("MCP server", () => {
-  it("advertises the five tools with JSON schemas derived from the contracts", async () => {
+  it("advertises the six tools with JSON schemas derived from the contracts", async () => {
     const { client } = await connect();
 
     const { tools } = await client.listTools();
@@ -48,6 +48,7 @@ describe("MCP server", () => {
 
     expect(Object.keys(byName).sort()).toEqual([
       "context_delete_document",
+      "context_get_atlas",
       "context_get_document",
       "context_list_documents",
       "context_render_t3_view",
@@ -64,6 +65,7 @@ describe("MCP server", () => {
     expect(upsert.properties.category?.enum).toEqual(["spec", "skill", "decision", "architecture", "guide", "reference", "note"]);
     expect(byName.context_delete_document?.annotations?.destructiveHint).toBe(true);
     expect(byName.context_render_t3_view?.annotations?.readOnlyHint).toBe(true);
+    expect(byName.context_get_atlas?.annotations?.readOnlyHint).toBe(true);
   });
 
   it("upserts, reads, lists and deletes documents with real effects on disk", async () => {
@@ -170,5 +172,73 @@ describe("MCP server", () => {
     ]);
     expect(view.json.html).toContain("data-cm-warnings");
     expect(view.json.html).toContain("Valid doc");
+  });
+
+  it("exposes ER entities, edges, backlinks, diagnostics, and suggested viewer paths via context_get_atlas", async () => {
+    const { client } = await connect();
+    await call(client, "context_upsert_document", {
+      id: "doc-spec",
+      title: "Doc Spec",
+      category: "spec",
+      body: [
+        "Uses [[storage-spec]].",
+        "",
+        "```er",
+        JSON.stringify({
+          name: "ContextDocument",
+          kind: "table",
+          fields: [{ name: "id", type: "varchar(80)", key: "pk" }],
+          relations: [{ to: "DocumentFile", label: "persists_as", cardinality: "1:1" }],
+        }),
+        "```",
+      ].join("\n"),
+    });
+    await call(client, "context_upsert_document", {
+      id: "storage-spec",
+      title: "Storage Spec",
+      category: "decision",
+      body: [
+        "```er",
+        JSON.stringify({
+          name: "DocumentFile",
+          kind: "table",
+          fields: [{ name: "path", type: "text", key: "pk" }],
+        }),
+        "```",
+      ].join("\n"),
+    });
+    await call(client, "context_upsert_document", {
+      id: "orphan-doc",
+      title: "Orphan",
+      category: "note",
+      body: "No links.",
+    });
+
+    const atlas = await call(client, "context_get_atlas", { selectedEntity: "DocumentFile" });
+
+    expect(atlas.isError).toBe(false);
+    expect(atlas.json).toMatchObject({
+      selectedId: "storage-spec",
+      selectedEntity: "DocumentFile",
+      selectedViewerPath: "/?doc=storage-spec&entity=DocumentFile",
+      connectedDocIds: ["doc-spec", "storage-spec"],
+    });
+    expect(atlas.json.entities).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "ContextDocument", viewerPath: "/?doc=doc-spec&entity=ContextDocument" }),
+        expect.objectContaining({ name: "DocumentFile", viewerPath: "/?doc=storage-spec&entity=DocumentFile" }),
+      ]),
+    );
+    expect(atlas.json.edges).toHaveLength(1);
+    expect(atlas.json.backlinksByDoc["storage-spec"]).toHaveLength(2);
+    expect(atlas.json.diagnostics).toEqual(
+      expect.arrayContaining([expect.objectContaining({ kind: "orphan_document", docId: "orphan-doc" })]),
+    );
+    expect(atlas.json.suggestedViewerPaths).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ docId: "doc-spec", entity: "ContextDocument", path: "/?doc=doc-spec&entity=ContextDocument" }),
+        expect.objectContaining({ docId: "orphan-doc", path: "/?doc=orphan-doc" }),
+      ]),
+    );
   });
 });

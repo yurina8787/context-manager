@@ -1,10 +1,14 @@
+import { buildContextAtlas } from "./graph.js";
 import { escapeHtml, serializeJsonForScript } from "./html.js";
 import { extractToc, renderMarkdownToSafeHtml } from "./markdown.js";
 import { countFacets } from "./search.js";
 import {
+  type AtlasEdge,
+  type ContextAtlas,
   type ContextDocument,
   type DocumentId,
   type DocumentWarning,
+  type PositionedEntity,
   type TocEntry,
   DOCUMENT_CATEGORIES,
   DOCUMENT_STATUSES,
@@ -88,6 +92,13 @@ function renderRoot(
       .toLowerCase(),
   }));
 
+  const atlas = buildContextAtlas(documents, warnings);
+  const erSection = renderErSection(atlas);
+  const erDataScript =
+    atlas.entities.length === 0
+      ? ""
+      : `<script type="application/json" data-cm-er-data>${serializeJsonForScript(buildErPayload(atlas))}</script>`;
+
   return [
     `<div class="cm" data-cm-root${selectedAttribute}>`,
     warningCallout,
@@ -97,6 +108,7 @@ function renderRoot(
     `<select class="cm-input" aria-label="Filter by status" data-cm-filter="status"><option value="">All statuses</option>${statusOptions.join("")}</select>`,
     "</div>",
     `<p class="cm-count" aria-live="polite" data-cm-count>${documents.length} ${documents.length === 1 ? "document" : "documents"}</p>`,
+    erSection,
     '<div class="cm-layout">',
     '<nav class="cm-list" aria-label="Documents">',
     '<ul role="list">',
@@ -109,10 +121,164 @@ function renderRoot(
     "</div>",
     "</div>",
     `<script type="application/json" data-cm-data>${serializeJsonForScript(data)}</script>`,
+    erDataScript,
     "</div>",
   ]
     .filter((part) => part !== "")
     .join("\n");
+}
+
+interface ErClientPayload {
+  readonly name: string;
+  readonly kind: string;
+  readonly logicalName?: string;
+  readonly summary?: string;
+  readonly docId: DocumentId;
+  readonly fields: PositionedEntity["fields"];
+  readonly outgoing: readonly { readonly to: string; readonly label: string; readonly cardinality?: string; readonly broken: boolean }[];
+  readonly incoming: readonly { readonly from: string; readonly label: string; readonly cardinality?: string }[];
+}
+
+function buildErPayload(atlas: ContextAtlas): readonly ErClientPayload[] {
+  return atlas.entities.map((entity) => ({
+    name: entity.name,
+    kind: entity.kind,
+    ...(entity.logicalName !== undefined ? { logicalName: entity.logicalName } : {}),
+    ...(entity.summary !== undefined ? { summary: entity.summary } : {}),
+    docId: entity.docId,
+    fields: entity.fields,
+    outgoing: atlas.edges
+      .filter((edge) => edge.from === entity.name)
+      .map((edge) => ({
+        to: edge.to,
+        label: edge.label,
+        ...(edge.cardinality !== undefined ? { cardinality: edge.cardinality } : {}),
+        broken: edge.broken,
+      })),
+    incoming: atlas.edges
+      .filter((edge) => !edge.broken && edge.to === entity.name)
+      .map((edge) => ({
+        from: edge.from,
+        label: edge.label,
+        ...(edge.cardinality !== undefined ? { cardinality: edge.cardinality } : {}),
+      })),
+  }));
+}
+
+function renderErSection(atlas: ContextAtlas): string {
+  if (atlas.entities.length === 0) {
+    return "";
+  }
+  const byName = new Map(atlas.entities.map((entity) => [entity.name, entity]));
+  const edgesSvg = atlas.edges
+    .map((edge) => renderErEdgeSvg(edge, byName))
+    .filter((part) => part !== "")
+    .join("\n");
+  const nodesSvg = atlas.entities.map((entity) => renderErNodeSvg(entity)).join("\n");
+  const first = atlas.entities[0];
+  const initialDetail = first === undefined ? "" : renderInitialErDetail(first, atlas.edges);
+
+  return [
+    '<section class="cm-er" aria-label="Entity relationship diagram" data-cm-er>',
+    `<div class="cm-er-head"><span class="cm-er-title">ER Diagram (${atlas.entities.length})</span><span class="cm-er-hint">Hover a table for details · Click to open document</span></div>`,
+    '<div class="cm-er-canvas">',
+    `<svg class="cm-er-svg" viewBox="0 0 ${atlas.canvas.width} ${atlas.canvas.height}" role="img" aria-label="Entity relationship diagram">`,
+    edgesSvg,
+    nodesSvg,
+    "</svg>",
+    "</div>",
+    `<div class="cm-er-detail" aria-live="polite" data-cm-er-detail${first !== undefined ? ` data-cm-er-active="${escapeHtml(first.name)}"` : ""}>${initialDetail}</div>`,
+    "</section>",
+  ].join("\n");
+}
+
+function renderErEdgeSvg(edge: AtlasEdge, byName: ReadonlyMap<string, PositionedEntity>): string {
+  const from = byName.get(edge.from);
+  const to = byName.get(edge.to);
+  if (from === undefined || to === undefined) {
+    return "";
+  }
+  const rightToLeft = from.x + from.width <= to.x;
+  const x1 = rightToLeft ? from.x + from.width : from.x;
+  const y1 = from.y + Math.round(from.height / 2);
+  const x2 = rightToLeft ? to.x : to.x + to.width;
+  const y2 = to.y + Math.round(to.height / 2);
+  const dx = Math.max(40, Math.abs(x2 - x1) * 0.45);
+  const c1x = rightToLeft ? x1 + dx : x1 - dx;
+  const c2x = rightToLeft ? x2 - dx : x2 + dx;
+  const midX = Math.round((x1 + x2) / 2);
+  const midY = Math.round((y1 + y2) / 2) - 6;
+  const labelText = edge.cardinality !== undefined ? `${edge.label} (${edge.cardinality})` : edge.label;
+
+  return [
+    `<g class="cm-er-edge" data-cm-er-edge data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}">`,
+    `<path d="M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}" fill="none" />`,
+    `<circle cx="${x2}" cy="${y2}" r="3.5" />`,
+    `<text x="${midX}" y="${midY}" text-anchor="middle">${escapeHtml(truncate(labelText, 28))}</text>`,
+    "</g>",
+  ].join("");
+}
+
+function renderErNodeSvg(entity: PositionedEntity): string {
+  const previewFields = entity.fields.slice(0, 3);
+  const fieldLines = previewFields.map((field, index) => {
+    const y = entity.y + 62 + index * 20;
+    const prefix = field.key === "pk" ? "PK " : field.key === "fk" ? "FK " : "";
+    const text = truncate(`${prefix}${field.name}: ${field.type}`, 28);
+    return `<text class="cm-er-field" x="${entity.x + 12}" y="${y}">${escapeHtml(text)}</text>`;
+  });
+  const more =
+    entity.fields.length > 3
+      ? `<text class="cm-er-more" x="${entity.x + 12}" y="${entity.y + 62 + 3 * 20}">+${entity.fields.length - 3} more</text>`
+      : "";
+  return [
+    `<g class="cm-er-node" tabindex="0" role="button" data-cm-er-node="${escapeHtml(entity.name)}" data-cm-er-doc="${escapeHtml(entity.docId)}">`,
+    `<rect class="cm-er-card" x="${entity.x}" y="${entity.y}" width="${entity.width}" height="${entity.height}" rx="8" />`,
+    `<line class="cm-er-divider" x1="${entity.x}" y1="${entity.y + 38}" x2="${entity.x + entity.width}" y2="${entity.y + 38}" />`,
+    `<text class="cm-er-name" x="${entity.x + 12}" y="${entity.y + 24}">${escapeHtml(truncate(entity.name, 20))}</text>`,
+    `<text class="cm-er-kind" x="${entity.x + entity.width - 12}" y="${entity.y + 24}" text-anchor="end">${escapeHtml(entity.kind)}</text>`,
+    ...fieldLines,
+    more,
+    "</g>",
+  ]
+    .filter((part) => part !== "")
+    .join("");
+}
+
+function renderInitialErDetail(entity: PositionedEntity, edges: readonly AtlasEdge[]): string {
+  const logical = entity.logicalName !== undefined ? ` <span class="cm-er-logical">${escapeHtml(entity.logicalName)}</span>` : "";
+  const summary = entity.summary !== undefined ? `<p class="cm-er-summary">${escapeHtml(entity.summary)}</p>` : "";
+  const fieldRows = entity.fields
+    .map(
+      (field) =>
+        `<tr><td>${escapeHtml(field.key === "none" ? "-" : field.key.toUpperCase())}</td><td><code>${escapeHtml(field.name)}</code></td><td><code>${escapeHtml(field.type)}</code></td><td>${escapeHtml(field.description ?? field.logicalName ?? field.references ?? "")}</td></tr>`,
+    )
+    .join("");
+  const table =
+    fieldRows === ""
+      ? ""
+      : `<div class="md-table"><table><thead><tr><th>Key</th><th>Field</th><th>Type</th><th>Details</th></tr></thead><tbody>${fieldRows}</tbody></table></div>`;
+  const relItems = [
+    ...edges
+      .filter((edge) => edge.from === entity.name)
+      .map((edge) => `<li>→ <code>${escapeHtml(edge.to)}</code> (${escapeHtml(edge.label)})</li>`),
+    ...edges
+      .filter((edge) => !edge.broken && edge.to === entity.name)
+      .map((edge) => `<li>← <code>${escapeHtml(edge.from)}</code> (${escapeHtml(edge.label)})</li>`),
+  ];
+  const rels = relItems.length === 0 ? "" : `<ul class="cm-er-rels">${relItems.join("")}</ul>`;
+  return [
+    `<div class="cm-er-detail-head"><strong>${escapeHtml(entity.name)}</strong>${logical}<span class="cm-badge">${escapeHtml(entity.kind)}</span><span class="cm-er-docref">${escapeHtml(entity.docId)}.md</span></div>`,
+    summary,
+    table,
+    rels,
+  ]
+    .filter((part) => part !== "")
+    .join("");
+}
+
+function truncate(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
 }
 
 function renderWarnings(warnings: readonly DocumentWarning[]): string {
@@ -247,6 +413,43 @@ const T3_DOCUMENTS_CSS = `
 .cm-body pre { background: var(--code-background); border-radius: var(--radius); padding: 12px 14px; overflow-x: auto; line-height: 1.45; }
 .cm-body pre code { background: transparent; padding: 0; font-size: 12.5px; }
 .cm-body blockquote { margin-left: 0; padding: 0 0 0 12px; border-left: 3px solid var(--border); color: var(--muted-foreground); }
+.cm-body blockquote.cm-callout { padding: 10px 12px; background: var(--secondary); border: 1px solid var(--border); border-left: 3px solid var(--foreground); border-radius: var(--radius); color: var(--foreground); }
+.cm-body .cm-callout-title { margin: 0 0 4px; font-size: 12px; font-weight: 700; letter-spacing: 0.02em; color: var(--secondary-foreground); }
+.cm-body a.cm-wikilink { font-weight: 500; text-decoration-style: dotted; }
+.cm-er { margin: 0 0 14px; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
+.cm-er-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; margin: 0 0 8px; }
+.cm-er-title { font-weight: 600; font-size: 13px; }
+.cm-er-hint { font-size: 12px; color: var(--muted-foreground); }
+.cm-er-canvas { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--code-background); padding: 6px; }
+.cm-er-svg { display: block; width: 100%; min-width: 480px; height: auto; }
+.cm-er-edge path { stroke: var(--muted-foreground); stroke-width: 1.5; opacity: 0.65; transition: opacity 120ms ease, stroke-width 120ms ease; }
+.cm-er-edge circle { fill: var(--muted-foreground); opacity: 0.7; }
+.cm-er-edge text { font-family: var(--font-mono); font-size: 10.5px; fill: var(--muted-foreground); }
+.cm-er-edge.is-highlighted path { stroke: var(--foreground); stroke-width: 2.25; opacity: 1; }
+.cm-er-edge.is-highlighted circle { fill: var(--foreground); opacity: 1; }
+.cm-er-edge.is-highlighted text { fill: var(--foreground); font-weight: 600; }
+.cm-er-edge.is-dimmed { opacity: 0.22; }
+.cm-er-node { cursor: pointer; transition: opacity 120ms ease; }
+.cm-er-node:focus-visible { outline: none; }
+.cm-er-card { fill: var(--card); stroke: var(--border); stroke-width: 1.25; }
+.cm-er-divider { stroke: var(--border); stroke-width: 1; }
+.cm-er-name { font-family: var(--font-sans); font-size: 12.5px; font-weight: 600; fill: var(--foreground); }
+.cm-er-kind { font-family: var(--font-mono); font-size: 10.5px; fill: var(--muted-foreground); }
+.cm-er-field { font-family: var(--font-mono); font-size: 11px; fill: var(--muted-foreground); }
+.cm-er-more { font-family: var(--font-sans); font-size: 10.5px; fill: var(--muted-foreground); }
+.cm-er-node.is-hovered .cm-er-card, .cm-er-node:focus-visible .cm-er-card { stroke: var(--foreground); stroke-width: 2.2; fill: var(--secondary); }
+.cm-er-node.is-neighbor .cm-er-card { stroke: var(--muted-foreground); stroke-width: 1.75; }
+.cm-er-node.is-dimmed { opacity: 0.35; }
+.cm-er-detail { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--code-background); font-size: 12.5px; }
+.cm-er-detail-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 6px; }
+.cm-er-logical, .cm-er-docref, .cm-er-summary { color: var(--muted-foreground); font-size: 12px; }
+.cm-er-docref { margin-left: auto; font-family: var(--font-mono); }
+.cm-er-summary { margin: 0 0 8px; }
+.cm-er-detail table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 6px 0 0; }
+.cm-er-detail th, .cm-er-detail td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; }
+.cm-er-detail th { background: var(--secondary); color: var(--secondary-foreground); font-weight: 600; }
+.cm-er-detail code { font-family: var(--font-mono); font-size: 11.5px; }
+.cm-er-rels { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--muted-foreground); }
 .cm-body hr { border: 0; border-top: 1px solid var(--border); margin: 1.2em 0; }
 .cm-body .md-table { overflow-x: auto; }
 .cm-body table { border-collapse: collapse; font-size: 13px; }
@@ -273,6 +476,81 @@ const CONTROLLER_SCRIPT = `
   const readData = (el) => {
     const node = el.querySelector("script[data-cm-data]");
     try { return JSON.parse((node && node.textContent) || "[]"); } catch { return []; }
+  };
+  const readErData = (el) => {
+    const node = el.querySelector("script[data-cm-er-data]");
+    try { return JSON.parse((node && node.textContent) || "[]"); } catch { return []; }
+  };
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] || c));
+  const toggleClass = (node, name, on) => {
+    if (!node) return;
+    if (node.classList && typeof node.classList.toggle === "function") {
+      node.classList.toggle(name, Boolean(on));
+      return;
+    }
+    const raw = (node.getAttribute && node.getAttribute("class")) || "";
+    const parts = raw.split(/\\s+/).filter(Boolean).filter((item) => item !== name);
+    if (on) parts.push(name);
+    if (node.setAttribute) node.setAttribute("class", parts.join(" "));
+  };
+  const renderErDetailHtml = (entity) => {
+    const logical = entity.logicalName ? ' <span class="cm-er-logical">' + esc(entity.logicalName) + "</span>" : "";
+    const summary = entity.summary ? '<p class="cm-er-summary">' + esc(entity.summary) + "</p>" : "";
+    const rows = (entity.fields || []).map((f) =>
+      "<tr><td>" + esc(f.key === "none" ? "-" : String(f.key || "").toUpperCase()) +
+      "</td><td><code>" + esc(f.name) + "</code></td><td><code>" + esc(f.type) +
+      "</code></td><td>" + esc(f.description || f.logicalName || f.references || "") + "</td></tr>").join("");
+    const table = rows ? '<div class="md-table"><table><thead><tr><th>Key</th><th>Field</th><th>Type</th><th>Details</th></tr></thead><tbody>' + rows + "</tbody></table></div>" : "";
+    const rels = []
+      .concat((entity.outgoing || []).map((r) => "<li>→ <code>" + esc(r.to) + "</code> (" + esc(r.label) + (r.broken ? " · missing" : "") + ")</li>"))
+      .concat((entity.incoming || []).map((r) => "<li>← <code>" + esc(r.from) + "</code> (" + esc(r.label) + ")</li>"));
+    const relHtml = rels.length ? '<ul class="cm-er-rels">' + rels.join("") + "</ul>" : "";
+    return '<div class="cm-er-detail-head"><strong>' + esc(entity.name) + "</strong>" + logical +
+      '<span class="cm-badge">' + esc(entity.kind) + '</span><span class="cm-er-docref">' + esc(entity.docId) + ".md</span></div>" +
+      summary + table + relHtml;
+  };
+  const applyErHighlight = (el, hoveredName) => {
+    const erRoot = el.querySelector("[data-cm-er]");
+    if (!erRoot) return;
+    const entities = readErData(el);
+    const edges = Array.from(erRoot.querySelectorAll("[data-cm-er-edge]"));
+    const nodes = Array.from(erRoot.querySelectorAll("[data-cm-er-node]"));
+    const neighbors = new Set();
+    if (hoveredName) {
+      edges.forEach((edge) => {
+        const from = edge.getAttribute("data-from");
+        const to = edge.getAttribute("data-to");
+        const connected = from === hoveredName || to === hoveredName;
+        toggleClass(edge, "is-highlighted", connected);
+        toggleClass(edge, "is-dimmed", !connected);
+        if (connected) {
+          if (from && from !== hoveredName) neighbors.add(from);
+          if (to && to !== hoveredName) neighbors.add(to);
+        }
+      });
+      nodes.forEach((node) => {
+        const name = node.getAttribute("data-cm-er-node");
+        toggleClass(node, "is-hovered", name === hoveredName);
+        toggleClass(node, "is-neighbor", name !== hoveredName && neighbors.has(name));
+        toggleClass(node, "is-dimmed", name !== hoveredName && !neighbors.has(name));
+      });
+      const detail = erRoot.querySelector("[data-cm-er-detail]");
+      const entity = entities.find((item) => item.name === hoveredName);
+      if (detail && entity) {
+        detail.setAttribute("data-cm-er-active", entity.name);
+        detail.innerHTML = renderErDetailHtml(entity);
+      }
+    } else {
+      edges.forEach((edge) => {
+        toggleClass(edge, "is-highlighted", false);
+        toggleClass(edge, "is-dimmed", false);
+      });
+      nodes.forEach((node) => {
+        toggleClass(node, "is-hovered", false);
+        toggleClass(node, "is-neighbor", false);
+        toggleClass(node, "is-dimmed", false);
+      });
+    }
   };
   const readUrlDoc = () => {
     try { return new URL(location.href).searchParams.get("doc"); } catch { return null; }
@@ -367,6 +645,34 @@ const CONTROLLER_SCRIPT = `
       if (found.index === 0 && state.selected) writeUrlDoc(state.selected);
       return;
     }
+    const erNode = target.closest("[data-cm-er-node]");
+    if (erNode) {
+      const found = findRoot(erNode);
+      if (!found) return;
+      const docId = erNode.getAttribute("data-cm-er-doc");
+      const entityName = erNode.getAttribute("data-cm-er-node");
+      if (entityName) applyErHighlight(found.el, entityName);
+      if (docId) {
+        const state = stateFor(found.el, found.index);
+        state.selected = docId;
+        applyRoot(found.el, found.index);
+        if (found.index === 0) writeUrlDoc(docId);
+      }
+      return;
+    }
+    const wikiLink = target.closest("a[data-cm-doc-link]");
+    if (wikiLink) {
+      const found = findRoot(wikiLink);
+      const docId = wikiLink.getAttribute("data-cm-doc-link");
+      if (found && docId && readData(found.el).some((doc) => doc.id === docId)) {
+        event.preventDefault();
+        const state = stateFor(found.el, found.index);
+        state.selected = docId;
+        applyRoot(found.el, found.index);
+        if (found.index === 0) writeUrlDoc(docId);
+      }
+      return;
+    }
     const link = target.closest("a[data-cm-toc]");
     if (link) {
       const heading = document.getElementById((link.getAttribute("href") || "").slice(1));
@@ -375,6 +681,35 @@ const CONTROLLER_SCRIPT = `
         heading.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     }
+  });
+  document.addEventListener("mouseover", (event) => {
+    const raw = event.target;
+    const target = raw && typeof raw.closest === "function" ? raw : raw && raw.parentElement ? raw.parentElement : null;
+    const erNode = target ? target.closest("[data-cm-er-node]") : null;
+    if (!erNode) return;
+    const found = findRoot(erNode);
+    if (!found) return;
+    applyErHighlight(found.el, erNode.getAttribute("data-cm-er-node"));
+  });
+  document.addEventListener("mouseout", (event) => {
+    const raw = event.target;
+    const target = raw && typeof raw.closest === "function" ? raw : raw && raw.parentElement ? raw.parentElement : null;
+    const erNode = target ? target.closest("[data-cm-er-node]") : null;
+    if (!erNode) return;
+    const related = event.relatedTarget;
+    if (related && typeof related.closest === "function" && related.closest("[data-cm-er-node]") === erNode) return;
+    const found = findRoot(erNode);
+    if (!found) return;
+    applyErHighlight(found.el, null);
+  });
+  document.addEventListener("focusin", (event) => {
+    const raw = event.target;
+    const target = raw && typeof raw.closest === "function" ? raw : raw && raw.parentElement ? raw.parentElement : null;
+    const erNode = target ? target.closest("[data-cm-er-node]") : null;
+    if (!erNode) return;
+    const found = findRoot(erNode);
+    if (!found) return;
+    applyErHighlight(found.el, erNode.getAttribute("data-cm-er-node"));
   });
   document.addEventListener("cm:refresh", applyAll);
   host.__cmApply = applyAll;

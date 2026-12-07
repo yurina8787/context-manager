@@ -65,6 +65,7 @@ class FakeElement {
   parentElement: FakeElement | null = null;
   hidden = false;
   textContent = "";
+  innerHTML = "";
   value = "";
 
   constructor(tag: string, attrs: Record<string, string> = {}, text = "") {
@@ -352,14 +353,15 @@ describe("renderT3DocumentsHtml", () => {
     const mountA = createFakeRoot(fragmentA);
     const mountB = createFakeRoot(fragmentB);
 
+    const expectedListeners = ["input", "change", "click", "mouseover", "mouseout", "focusin", "cm:refresh"];
     host.container.append(mountA.root);
     host.runScript(controllerScript);
-    expect(host.addListenerCalls).toEqual(["input", "change", "click", "cm:refresh"]);
+    expect(host.addListenerCalls).toEqual(expectedListeners);
 
     // Mount a second fragment and run the controller script again: listeners must not duplicate.
     host.container.append(mountB.root);
     host.runScript(controllerScript);
-    expect(host.addListenerCalls).toEqual(["input", "change", "click", "cm:refresh"]);
+    expect(host.addListenerCalls).toEqual(expectedListeners);
 
     // Both roots initialized independently with their own selected document.
     expect(mountA.articles[0]?.hidden).toBe(true);
@@ -391,6 +393,143 @@ describe("renderT3DocumentsHtml", () => {
     expect(replacementA.search.value).toBe("setup");
     expect(replacementA.count.textContent).toBe("1 of 2 documents");
     expect(replacementA.articles[1]?.hidden).toBe(false);
+  });
+
+  it("renders a compact interactive ER SVG diagram and hover detail card using only T3 CSS variables", () => {
+    const orderDoc = makeDocument({
+      id: "order-spec",
+      title: "Order Spec",
+      category: "spec",
+      body: [
+        "Links to [[customer-spec]].",
+        "",
+        "```er",
+        JSON.stringify({
+          name: "Order",
+          kind: "table",
+          logicalName: "注文",
+          summary: "Customer order <script>alert(1)</script>",
+          fields: [
+            { name: "id", type: "uuid", key: "pk", description: "Primary key" },
+            { name: "customer_id", type: "uuid", key: "fk", references: "Customer.id" },
+          ],
+          relations: [{ to: "Customer", label: "placed_by", cardinality: "N:1" }],
+        }),
+        "```",
+      ].join("\n"),
+    });
+    const customerDoc = makeDocument({
+      id: "customer-spec",
+      title: "Customer Spec",
+      category: "spec",
+      body: [
+        "```er",
+        JSON.stringify({
+          name: "Customer",
+          kind: "table",
+          logicalName: "顧客",
+          fields: [{ name: "id", type: "uuid", key: "pk" }],
+        }),
+        "```",
+      ].join("\n"),
+    });
+    const isolatedDoc = makeDocument({
+      id: "audit-spec",
+      title: "Audit Spec",
+      category: "spec",
+      body: [
+        "```er",
+        JSON.stringify({
+          name: "AuditLog",
+          kind: "stream",
+          fields: [{ name: "seq", type: "bigint", key: "pk" }],
+        }),
+        "```",
+      ].join("\n"),
+    });
+
+    const erHtml = renderT3DocumentsHtml({
+      title: "ER View",
+      documents: [orderDoc, customerDoc, isolatedDoc],
+      selectedId: documentId("order-spec"),
+      warnings: [],
+    });
+    const erCss = styleBlocks(erHtml);
+    const outsideScripts = erHtml.replace(/<script(?: [^>]*)?>[\s\S]*?<\/script>/g, "");
+
+    const usedVars = new Set([...erCss.matchAll(/var\((--[\w-]+)/g)].map((match) => match[1] ?? ""));
+    expect([...usedVars].filter((name) => !ALLOWED_VARIABLES.has(name))).toEqual([]);
+    expect(erCss).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
+    expect(outsideScripts).toContain("data-cm-er");
+    expect(outsideScripts).toContain('data-cm-er-node="Order"');
+    expect(outsideScripts).toContain('data-cm-er-node="Customer"');
+    expect(outsideScripts).toContain('data-cm-er-edge data-from="Order" data-to="Customer"');
+    expect(outsideScripts).not.toContain("<script>alert(1)</script>");
+    expect(outsideScripts).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+
+    // VM test for hover highlight, hover detail rendering, and click-to-open-document.
+    const scripts = scriptBodies(erHtml);
+    const erPayload = scripts.find((body) => body.includes('"placed_by"')) ?? "[]";
+    const controllerScript = scripts.find((body) => !body.startsWith("[")) ?? "";
+
+    const host = createFakeHost();
+    const mount = createFakeRoot(erHtml);
+    const erRoot = new FakeElement("section", { "data-cm-er": "" });
+    const edgeOrderCustomer = new FakeElement("g", {
+      class: "cm-er-edge",
+      "data-cm-er-edge": "",
+      "data-from": "Order",
+      "data-to": "Customer",
+    });
+    const nodeOrder = new FakeElement("g", {
+      class: "cm-er-node",
+      "data-cm-er-node": "Order",
+      "data-cm-er-doc": "order-spec",
+    });
+    const nodeCustomer = new FakeElement("g", {
+      class: "cm-er-node",
+      "data-cm-er-node": "Customer",
+      "data-cm-er-doc": "customer-spec",
+    });
+    const nodeAudit = new FakeElement("g", {
+      class: "cm-er-node",
+      "data-cm-er-node": "AuditLog",
+      "data-cm-er-doc": "audit-spec",
+    });
+    const detail = new FakeElement("div", { "data-cm-er-detail": "" });
+    const erDataScript = new FakeElement("script", { "data-cm-er-data": "" }, erPayload);
+    const wikiLink = new FakeElement("a", { "data-cm-doc-link": "audit-spec" });
+    erRoot.append(edgeOrderCustomer, nodeOrder, nodeCustomer, nodeAudit, detail);
+    mount.root.append(erRoot, erDataScript, wikiLink);
+    host.container.append(mount.root);
+
+    host.runScript(controllerScript);
+
+    // Hovering Order highlights Order, its neighbor Customer, and edge Order->Customer, while dimming AuditLog.
+    host.document.dispatchEvent({ type: "mouseover", target: nodeOrder });
+    expect(nodeOrder.getAttribute("class")).toContain("is-hovered");
+    expect(nodeCustomer.getAttribute("class")).toContain("is-neighbor");
+    expect(nodeAudit.getAttribute("class")).toContain("is-dimmed");
+    expect(edgeOrderCustomer.getAttribute("class")).toContain("is-highlighted");
+    expect(detail.getAttribute("data-cm-er-active")).toBe("Order");
+    expect(detail.innerHTML).toContain("customer_id");
+    expect(detail.innerHTML).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(detail.innerHTML).not.toContain("<script>alert(1)</script>");
+
+    // Mouseout clears highlight classes.
+    host.document.dispatchEvent({ type: "mouseout", target: nodeOrder });
+    expect(nodeAudit.getAttribute("class")).not.toContain("is-dimmed");
+
+    // Clicking Customer node selects customer-spec document.
+    host.document.dispatchEvent({ type: "click", target: nodeCustomer });
+    expect(mount.articles[1]?.hidden).toBe(false);
+    expect(mount.articles[0]?.hidden).toBe(true);
+
+    // Clicking wiki link switches to audit-spec document.
+    let prevented = false;
+    host.document.dispatchEvent({ type: "click", target: wikiLink, preventDefault: () => { prevented = true; } });
+    expect(prevented).toBe(true);
+    expect(mount.articles[2]?.hidden).toBe(false);
   });
 });
 

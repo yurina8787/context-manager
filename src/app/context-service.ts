@@ -1,5 +1,7 @@
-import type { RenderViewRequest, UpsertDocumentCommand } from "../contracts/schemas.js";
-import { extractToc, renderMarkdownToSafeHtml } from "../domain/markdown.js";
+import { type AtlasRequest, type RenderViewRequest, type UpsertDocumentCommand, LIMIT_MAX } from "../contracts/schemas.js";
+import { buildContextAtlas } from "../domain/graph.js";
+import { escapeHtml } from "../domain/html.js";
+import { extractToc, renderMarkdownToSafeHtml, serializeDocumentMarkdown } from "../domain/markdown.js";
 import type { Clock, DocumentRepository } from "../domain/ports.js";
 import { type DocumentFacets, countFacets, searchDocuments } from "../domain/search.js";
 import {
@@ -10,11 +12,14 @@ import {
   resolveSelectedId,
 } from "../domain/t3-html-renderer.js";
 import {
+  type BacklinkEntry,
+  type ContextAtlas,
   type ContextDocument,
   type DocumentId,
   type DocumentQuery,
   type DocumentSummary,
   type DocumentWarning,
+  type EntityDefinition,
   type Result,
   type TocEntry,
   conflict,
@@ -72,7 +77,26 @@ export interface RenderedT3Fragment {
   readonly warnings: readonly DocumentWarning[];
 }
 
+export interface AtlasDocumentItem {
+  readonly document: ContextDocument;
+  readonly html: string;
+  readonly toc: readonly TocEntry[];
+  readonly rawMarkdown: string;
+  readonly entities: readonly EntityDefinition[];
+  readonly backlinks: readonly BacklinkEntry[];
+}
+
+export interface ContextAtlasSnapshot {
+  readonly title: string;
+  readonly documents: readonly AtlasDocumentItem[];
+  readonly atlas: ContextAtlas;
+  readonly warnings: readonly DocumentWarning[];
+  readonly selectedId: DocumentId | null;
+  readonly selectedEntity: string | null;
+}
+
 export const DEFAULT_VIEW_TITLE = "Context documents";
+export const DEFAULT_ATLAS_TITLE = "Context Atlas";
 export const DEFAULT_VIEW_LIMIT = 50;
 
 export class ContextService {
@@ -240,6 +264,71 @@ export class ContextService {
       documentCount: view.value.documents.length,
       selectedId: resolveSelectedId(view.value) ?? null,
       warnings: view.value.warnings,
+    });
+  }
+
+  /** Builds the complete Context Atlas snapshot (rendered documents, ER graph, backlinks, and diagnostics). */
+  async getAtlas(request: AtlasRequest = {}): Promise<Result<ContextAtlasSnapshot>> {
+    const all = await this.#repository.list();
+    if (!all.ok) {
+      return all;
+    }
+    const { documents: allDocuments, warnings } = all.value;
+    const { selectedId, selectedEntity, title = DEFAULT_ATLAS_TITLE, ...query } = request;
+    let documents = searchDocuments(allDocuments, {
+      ...query,
+      limit: query.limit ?? LIMIT_MAX,
+    }).hits.map((hit) => hit.document);
+
+    if (selectedId !== undefined && !documents.some((document) => document.id === selectedId)) {
+      const selected = allDocuments.find((document) => document.id === selectedId);
+      if (selected === undefined) {
+        return err(notFound(selectedId));
+      }
+      documents = [selected, ...documents];
+    }
+
+    const atlas = buildContextAtlas(documents, warnings);
+    const entitiesByDoc = new Map<DocumentId, EntityDefinition[]>();
+    for (const entity of atlas.entities) {
+      const bucket = entitiesByDoc.get(entity.docId) ?? [];
+      bucket.push(entity);
+      entitiesByDoc.set(entity.docId, bucket);
+    }
+
+    const items: AtlasDocumentItem[] = documents.map((document) => {
+      const anchorPrefix = `${document.id}--`;
+      let toc: readonly TocEntry[] = [];
+      let html: string;
+      try {
+        toc = extractToc(document.body);
+        html = renderMarkdownToSafeHtml(document.body, { anchorPrefix });
+      } catch {
+        html = `<pre><code>${escapeHtml(document.body)}</code></pre>`;
+      }
+      return {
+        document,
+        html,
+        toc,
+        rawMarkdown: serializeDocumentMarkdown(document),
+        entities: entitiesByDoc.get(document.id) ?? [],
+        backlinks: atlas.backlinksByDoc[document.id] ?? [],
+      };
+    });
+
+    const matchedEntity =
+      selectedEntity !== undefined ? atlas.entities.find((entity) => entity.name === selectedEntity) : undefined;
+    const resolvedDocId: DocumentId | null = selectedId ?? matchedEntity?.docId ?? documents[0]?.id ?? null;
+    const resolvedEntity: string | null =
+      matchedEntity?.name ?? (resolvedDocId !== null ? (entitiesByDoc.get(resolvedDocId)?.[0]?.name ?? null) : null);
+
+    return ok({
+      title,
+      documents: items,
+      atlas,
+      warnings,
+      selectedId: resolvedDocId,
+      selectedEntity: resolvedEntity,
     });
   }
 }

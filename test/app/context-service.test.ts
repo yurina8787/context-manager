@@ -308,6 +308,63 @@ describe.each(adapters)("ContextService (%s)", (_name, createRepository) => {
     expect(result).toMatchObject({ ok: false, error: { kind: "validation_error", issues: [{ path: "limit" }] } });
     expect(value(await service.renderT3View({ limit: 1 })).documentCount).toBe(1);
   });
+
+  it("builds a ContextAtlasSnapshot with rendered HTML, raw markdown, ER entities, backlinks, and diagnostics", async () => {
+    const service = setup();
+    await service.upsertDocument({
+      id: documentId("order-spec"),
+      title: "Order Spec",
+      category: "spec",
+      body: [
+        "See [[user-spec]] and [[missing-spec]].",
+        "",
+        "```er",
+        JSON.stringify({
+          name: "Order",
+          kind: "table",
+          fields: [{ name: "user_id", type: "uuid", key: "fk", references: "User.id" }],
+          relations: [{ to: "User", label: "placed_by", cardinality: "N:1" }],
+        }),
+        "```",
+      ].join("\n"),
+    });
+    await service.upsertDocument({
+      id: documentId("user-spec"),
+      title: "User Spec",
+      category: "spec",
+      body: [
+        "```er",
+        JSON.stringify({
+          name: "User",
+          kind: "table",
+          fields: [{ name: "id", type: "uuid", key: "pk" }],
+        }),
+        "```",
+      ].join("\n"),
+    });
+    await service.upsertDocument({
+      id: documentId("orphan-note"),
+      title: "Orphan Note",
+      category: "note",
+      body: "Standalone.",
+    });
+
+    const snapshot = value(await service.getAtlas({ selectedEntity: "User" }));
+
+    expect(snapshot.title).toBe("Context Atlas");
+    expect(snapshot.selectedId).toBe("user-spec");
+    expect(snapshot.selectedEntity).toBe("User");
+    expect(snapshot.documents).toHaveLength(3);
+    const userDoc = snapshot.documents.find((item) => item.document.id === "user-spec");
+    expect(userDoc?.rawMarkdown).toContain("id: user-spec");
+    expect(userDoc?.entities.map((e) => e.name)).toEqual(["User"]);
+    expect(userDoc?.backlinks.map((b) => b.reason)).toEqual(["er_relation", "er_relation", "wiki_link"]);
+    expect(snapshot.atlas.connectedDocIds).toEqual(["order-spec", "user-spec"]);
+    expect(snapshot.atlas.diagnostics.map((d) => d.kind)).toEqual(
+      expect.arrayContaining(["broken_wiki_link", "orphan_document"]),
+    );
+    expect(errorKind(await service.getAtlas({ selectedId: documentId("missing") }))).toBe("not_found");
+  });
 });
 
 describe("ContextService compile-time type safety", () => {
@@ -330,6 +387,8 @@ describe("ContextService compile-time type safety", () => {
       void service.renderT3View({ bogus: true });
       // @ts-expect-error unknown fragment property must be rejected
       void service.renderT3Fragment({ bogus: true });
+      // @ts-expect-error unknown atlas property must be rejected
+      void service.getAtlas({ bogus: true });
     };
     expect(typeof checkTypes).toBe("function");
   });
