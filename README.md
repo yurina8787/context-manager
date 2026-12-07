@@ -1,19 +1,20 @@
 # context-manager (Context Atlas)
 
-Markdown context & ER atlas for coding agents, with strict Ports & Adapters boundaries, zero extra runtime dependencies, and T3 Code viewing via MCP, inline `html_render`, and a 3-pane local live viewer.
+Markdown context and ER atlas for coding agents, with Ports & Adapters boundaries, zero extra runtime dependencies, and T3 Code viewing via the Preview panel, MCP, and inline `html_render`.
 
 ## Features
 
-- **3-pane Context Atlas viewer (`serve`)**:
-  - **Left index**: grouped by `仕様` (`spec`), `Skills` (`skill`), `決定` (`decision`), and `設計・ガイド` (`architecture` / `guide` / `reference` / `note`), with `すべて` / `ERと接続` scope filter, category filter, and live index/orphan status bar.
-  - **Center `dynamic-er` canvas**: deterministic layered ER diagram parsed from fenced ` ```er ` JSON blocks; **hovering** any table immediately highlights connected edges & neighbors and reveals a mode-aware (`コンテキスト` / `論理` / `物理`) detail dock with full fields, relations, and linked doc summary; clicking pins selection and syncs URL query params; cards can be dragged smoothly and reset.
-  - **Right detail panel**: `仕様` (safe rendered Markdown with `[!DECIDED]` / `[!NOTE]` / `[!WARNING]` callouts, clickable `[[doc-id]]` wiki links, and `</>` raw Markdown toggle), `バックリンク` (reverse lookup from wiki links + ER relations/FKs), `検査` (orphan docs, broken wiki links, broken ER relations, skipped/invalid files), plus `ER要素と開く` focus button and `+ 仕様を追加` / edit modal (`POST /api/documents`).
-- **Inline T3 `html_render` view (`context_render_t3_view`)**: self-contained page using only T3 CSS variables, including a compact interactive ER SVG diagram + hover detail card whenever ER blocks are present.
-- **Graph inspection for agents (`context_get_atlas`)**: read-only MCP tool returning entities, edges, backlinks, diagnostics, and suggested Preview URLs (`/?doc=<id>&entity=<name>`).
+- **Context Atlas live viewer (`serve`)**
+  - **Responsive layout for T3 Preview panels**: on narrow vertical panels (`<= 1040px`), switches to a stacked layout (fit-to-width ER canvas on top, detail tabs below, slide-over `索引` drawer). On wide screens (`> 1040px`), displays all three panes side by side.
+  - **`dynamic-er` canvas**: deterministic layered ER diagram parsed from fenced ` ```er ` JSON blocks with bidirectional edge separation, `コンテキスト` / `論理` / `物理` view modes, `全体` / `100%` zoom toggle, and drag-to-reposition. Hovering a table highlights its connected edges and neighbor tables without covering the diagram. Clicking a table selects it, displays full fields and relations (`ER詳細` tab in vertical panels, bottom dock on wide screens), and syncs URL query parameters.
+  - **Context index**: grouped by `仕様` (`spec`), `Skills` (`skill`), `決定` (`decision`), and `設計・ガイド` (`architecture` / `guide` / `reference` / `note`), with `すべて` / `ERと接続` scope filter, category filter, and live index/orphan status bar.
+  - **Detail panel**: `ER詳細` (mode-aware field table and relation list), `仕様` (safe Markdown with `[!DECIDED]` / `[!NOTE]` / `[!WARNING]` callouts, collapsible `er` JSON blocks, clickable `[[doc-id]]` wiki links, and `</>` raw Markdown toggle), `バックリンク` (reverse lookup from wiki links and ER relations/FKs), `検査` (orphan docs, broken wiki links, broken ER relations, skipped/invalid files), `ER要素と開く` focus button, and `+ 仕様を追加` / `編集` modal (`POST /api/documents`).
+- **Inline T3 `html_render` view (`context_render_t3_view`)**: self-contained page using T3 CSS variables, with an interactive ER SVG diagram when ER blocks are present.
+- **Graph inspection for agents (`context_get_atlas`)**: read-only MCP tool returning entities, edges, backlinks, diagnostics, and `/?doc=<id>&entity=<name>` Preview paths.
 
 ## Architecture
 
-Each layer has one job, enforced automatically by `scripts/check-boundaries.mjs`:
+`scripts/check-boundaries.mjs` enforces every layer rule and rejects circular imports:
 
 | Layer | Allowed imports | Role |
 | --- | --- | --- |
@@ -39,26 +40,37 @@ node dist/adapters/cli/main.js serve --port 4173
 
 ## T3 Code setup
 
-### 1. Live 3-pane Context Atlas in T3 Preview (`serve` + `preview_*`)
+### 1. Context Atlas in T3 Preview panel (`serve` + `preview_*`)
 
-Start `node dist/adapters/cli/main.js serve --port 4173` and open:
+Start the local viewer:
+
+```sh
+node <repo>/dist/adapters/cli/main.js serve --dir ./docs/context --port 4173
+```
+
+Open the Preview panel in T3 Code (`Ctrl + Shift + J` on Linux/Windows, `Cmd + Shift + J` on Mac) and navigate to:
 
 - `http://127.0.0.1:4173/`
-- Deep link to a specific document, ER entity, view mode, or tab:
-  `http://127.0.0.1:4173/?doc=context-document-spec&entity=ContextDocument&mode=physical&tab=spec`
+- Deep link to a document, ER entity, view mode, or tab:
+  `http://127.0.0.1:4173/?doc=context-document-spec&entity=ContextDocument&mode=context&tab=er`
+  (`mode`: `context` | `logical` | `physical`, `tab`: `er` | `spec` | `backlinks` | `diagnostics`)
 
-Security: binds to `127.0.0.1` only, enforces localhost `Host` checks, strict CSP, and for `POST /api/documents` enforces same-origin localhost `Origin`, `application/json` `Content-Type`, body size cap (`BODY_MAX_LENGTH + 32768`), and single-boundary Zod validation.
+To launch with one click from T3 Code, add the `serve` command above under the project's **Scripts** settings.
 
-### 2. Inline thread view & agent inspection (MCP + `html_render`)
+Security: binds to `127.0.0.1` only, validates localhost `Host`, sets a strict CSP, and on `POST /api/documents` enforces same-origin localhost `Origin`, `application/json` `Content-Type`, body size cap (`BODY_MAX_LENGTH + 32768`), and single-boundary Zod validation.
 
-Register the stdio MCP server in T3 Code via `t3_mcp_server_update`:
+### 2. MCP server and inline `html_render`
+
+Register the stdio MCP server in T3 Code via `t3_mcp_server_update` (use an absolute Node >=24 path if Node is managed by nvm):
 
 ```json
 {
   "command": "node",
-  "args": ["<repo>/dist/adapters/cli/main.js", "mcp", "--dir", "/path/to/docs/context"]
+  "args": ["<repo>/dist/adapters/cli/main.js", "mcp"]
 }
 ```
+
+When `--dir` is omitted, the server reads `./docs/context` in the current project workspace (or `$CONTEXT_MANAGER_DIR`).
 
 Exposed MCP tools:
 

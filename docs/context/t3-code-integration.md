@@ -16,9 +16,11 @@ updatedAt: 2026-12-07T12:00:00.000Z
 
 公式 T3 Code 環境で動作する 2 経路を共通の `ContextService` 上に用意しています（設計境界は [[architecture]]、ER グラフ仕様は [[atlas-graph-spec]]）。
 
-1. **T3 Preview パネル向け 3 ペイン Context Atlas (`serve` + `preview_*`)**:
-   - `context-manager serve --port 4173` が `127.0.0.1` でローカルサーバーを起動し、左ペイン（種別別コンテキスト索引）、中央ペイン（`dynamic-er` ホバー詳細付き ER キャンバス）、右ペイン（`仕様` / `バックリンク` / `検査` タブ + Raw Markdown 切替）を表示します。
-   - クエリパラメータ `/?doc=<id>&entity=<name>&mode=<context|logical|physical>&tab=<spec|backlinks|diagnostics>` でディープリンクでき、`/api/events` (SSE) でファイル変更を即時反映します。
+1. **T3 Preview パネル向け Context Atlas (`serve` + `preview_*`)**:
+   - `context-manager serve --port 4173` が `127.0.0.1` でローカルサーバーを起動し、広い画面では 3 ペイン、T3 の縦長 Preview パネル (`<= 1040px`) では上段に自動フィット ER 図・下段に `ER詳細` / `仕様` / `バックリンク` / `検査` タブ・左上にスライド式 `索引` ドロワーを配置します。
+   - ER テーブルへホバーすると関連エッジと隣接ノードのみを強調し、図を隠しません。クリックすると `ER詳細` タブ（広い画面では下部ドック）へカラム定義・リレーション・関連仕様を表示します。
+   - クエリパラメータ `/?doc=<id>&entity=<name>&mode=<context|logical|physical>&tab=<er|spec|backlinks|diagnostics>` でディープリンクでき、`/api/events` (SSE) でファイル変更を即時反映します。
+   - T3 Code 上で Preview パネルを開くには `Ctrl + Shift + J`（Mac は `Cmd + Shift + J`）を使います。プロジェクト設定の Scripts に `serve` コマンドを登録すると 1 クリックで起動できます。
    - 画面上の `+ 仕様を追加` / `編集` モーダルから `POST /api/documents` で直接作成・更新できます。
 2. **スレッド内インライン表示 (MCP + `html_render`)**:
    - `context_render_t3_view` が返す自己完結 HTML を T3 の `html_preview` と `html_render` へ渡します。
