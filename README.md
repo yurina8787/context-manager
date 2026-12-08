@@ -1,35 +1,40 @@
 # context-manager (Context Atlas)
 
-Markdown context and ER atlas for coding agents, with Ports & Adapters boundaries, zero extra runtime dependencies, and T3 Code viewing via the Preview panel, MCP, and inline `html_render`.
+コーディングエージェント向けの Markdown コンテキスト & ER アトラスです。Ports & Adapters による厳密な層分離、最小限のランタイム依存、および T3 Code（Preview パネル・MCP・インライン `html_render`）からの快適な閲覧・編集に対応しています。
 
-## Features
+## 主な機能
 
-- **Context Atlas live viewer (`serve`)**
-  - **Responsive layout for T3 Preview panels**: on narrow vertical panels (`<= 1040px`), switches to a stacked layout (fit-to-width ER canvas on top, detail tabs below, slide-over `索引` drawer). On wide screens (`> 1040px`), displays all three panes side by side.
-  - **`dynamic-er` canvas**: deterministic layered ER diagram parsed from fenced ` ```er ` JSON blocks with bidirectional edge separation, `コンテキスト` / `論理` / `物理` view modes, `全体` / `100%` zoom toggle, and drag-to-reposition. Hovering a table highlights its connected edges and neighbor tables without covering the diagram. Clicking a table selects it, displays full fields and relations (`ER詳細` tab in vertical panels, bottom dock on wide screens), and syncs URL query parameters.
-  - **Context index**: grouped by `仕様` (`spec`), `Skills` (`skill`), `決定` (`decision`), and `設計・ガイド` (`architecture` / `guide` / `reference` / `note`), with `すべて` / `ERと接続` scope filter, category filter, and live index/orphan status bar.
-  - **Detail panel**: `ER詳細` (mode-aware field table and relation list), `仕様` (safe Markdown with `[!DECIDED]` / `[!NOTE]` / `[!WARNING]` callouts, collapsible `er` JSON blocks, clickable `[[doc-id]]` wiki links, and `</>` raw Markdown toggle), `バックリンク` (reverse lookup from wiki links and ER relations/FKs), `検査` (orphan docs, broken wiki links, broken ER relations, skipped/invalid files), `ER要素と開く` focus button, and `+ 仕様を追加` / `編集` modal (`POST /api/documents`).
-- **Inline T3 `html_render` view (`context_render_t3_view`)**: self-contained page using T3 CSS variables, with an interactive ER SVG diagram when ER blocks are present.
-- **Graph inspection for agents (`context_get_atlas`)**: read-only MCP tool returning entities, edges, backlinks, diagnostics, and `/?doc=<id>&entity=<name>` Preview paths.
+- **Context Atlas ライブビューア**
+  - **T3 Preview パネル向けレスポンシブ設計**: 縦長パネル（幅 `<= 1040px`）では、上部に全体表示の ER キャンバス、下部に詳細タブ、左上の `索引` ボタンから開くスライドオーバードロワーへ自動切り替え。横長画面（`> 1040px`）では 3 ペインを並列表示します。
+  - **`dynamic-er` キャンバス**: Markdown 内の ```` ```er ```` JSON ブロックから決定論的なレイヤー型 ER 図を自動生成します。双方向リレーション線の分離、`コンテキスト` / `論理` / `物理` 表示切替、`全体` / `100%` ズーム切替、ノードのドラッグ配置に対応。テーブルをホバーすると接続された辺と隣接テーブルだけを強調表示し（図を覆うオーバーレイは出ません）、クリックすると選択状態になって詳細（縦長パネルでは `ER詳細` タブ、横長画面では下部ドック）を表示します。
+  - **コンテキスト索引**: `仕様` (`spec`)、`Skills` (`skill`)、`決定` (`decision`)、`設計・ガイド` (`architecture` / `guide` / `reference` / `note`) でグルーピング。全文検索、`すべて` / `ERと接続` スコープ切替、カテゴリ絞り込み、孤立文書・更新状態のステータスバーを備えます。
+  - **詳細ペイン**:
+    - `ER詳細`: 表示モード連動のフィールド定義表とリレーション一覧。
+    - `仕様`: `[!DECIDED]` / `[!NOTE]` / `[!WARNING]` コールアウト、折りたたみ式 `er` JSON ブロック、クリック可能な `[[doc-id]]` Wiki リンク、`Raw`（Markdown 原文切替）、`編集`（編集モーダル）、`解除`（ER 選択解除）。
+    - `バックリンク`: この文書を参照している Wiki リンク・ER リレーション・FK の逆引き一覧。リンク先ファイルパスを明示し、クリックすると参照元ドキュメントを開いて該当 `[[...]]` 箇所へスクロール・ハイライトします。
+    - `検査`: 孤立文書、Wiki リンク切れ、ER 参照切れ、不正ファイル名、破損ドキュメントの診断一覧。
+    - `ER要素と開く` フォーカスボタン、および `+ 仕様を追加` / `編集` モーダル（`POST /api/documents`）。
+- **インライン T3 `html_render` ビュー (`context_render_t3_view`)**: T3 CSS 変数に対応した自己完結 HTML ページを生成（ER ブロックがある場合はインタラクティブ ER 図付き）。
+- **エージェント向けグラフ検査 & 自動ビューア起動 (`context_get_atlas`)**: エンティティ・辺・バックリンク・診断結果と Preview パスを返す読み取り専用 MCP ツール。MCP 経由で呼ぶとローカルビューアを自動起動します。
 
-## Architecture
+## アーキテクチャ
 
-`scripts/check-boundaries.mjs` enforces every layer rule and rejects circular imports:
+`scripts/check-boundaries.mjs` により各層の依存ルールと循環インポート禁止を機械的に検証しています。
 
-| Layer | Allowed imports | Role |
+| 層 | 許可されるインポート | 役割 |
 | --- | --- | --- |
-| `src/domain` | `src/domain` only | Branded types, ER & wiki-link extractors, `buildContextAtlas` layout/backlink/diagnostics graph (`graph.ts`), safe Markdown renderer, search ranking, T3 HTML renderer |
-| `src/contracts` | `zod`, `src/domain` | Boundary parsing schemas for IDs, tags, queries, upserts, and view/atlas requests |
-| `src/app` | `src/domain`, `src/contracts` | Typed `ContextService` use cases (`listDocuments`, `getDocument`, `getDocumentView`, `upsertDocument`, `deleteDocument`, `getAtlas`, `renderT3View`) |
-| `src/adapters` | Inner layers + Node/SDK | `fs` (one `<id>.md` per document, atomic rename, per-id lock, partial-failure warnings), `memory`, `mcp`, `http` Context Atlas live viewer, `cli` |
+| `src/domain` | `src/domain` のみ | ブランド型、ER・Wiki リンク抽出、`buildContextAtlas`（レイアウト・バックリンク・診断グラフ）、安全な Markdown レンダラ、検索ランキング、T3 HTML レンダラ |
+| `src/contracts` | `zod`, `src/domain` | ID・タグ・検索クエリ・upsert・ビュー／アトラス要求の境界バリデーションスキーマ |
+| `src/app` | `src/domain`, `src/contracts` | 型安全なユースケース `ContextService`（`listDocuments` / `getDocument` / `getDocumentView` / `upsertDocument` / `deleteDocument` / `getAtlas` / `renderT3View`） |
+| `src/adapters` | 内側の層 + Node/SDK | `fs`（1文書1ファイル `<id>.md`・原子リネーム・ID単位ロック・部分破損耐性）、`memory`、`mcp`、`http`（Context Atlas ライブビューア）、`cli` |
 
-## Quick start (first-time install)
+## クイックスタート（初回セットアップ）
 
-### Option A: Let your agent install everything (recommended)
+### 方法 A: エージェントにセットアップを任せる（推奨）
 
-Point your agent at [skills/install-context-atlas/SKILL.md](skills/install-context-atlas/SKILL.md) (or invoke `$install-context-atlas` once installed). It checks Node `>=24`, runs `npm install && npm run check`, installs the bundled skills, registers the `context-manager` MCP server via `t3_mcp_server_update`, and verifies live stdio startup.
+エージェントに [skills/install-context-atlas/SKILL.md](skills/install-context-atlas/SKILL.md) を渡すか、導入済みなら `$install-context-atlas` を実行します。Node `>=24` の確認、`npm install && npm run check`、同梱スキルのインストール、`t3_mcp_server_update` による MCP サーバー登録、stdio 起動確認までを自動で行います。
 
-### Option B: Manual CLI install
+### 方法 B: 手動 CLI セットアップ
 
 ```sh
 npm install
@@ -37,9 +42,9 @@ npm run check
 npm run install:skills
 ```
 
-`npm run install:skills` links [skills/context-atlas/SKILL.md](skills/context-atlas/SKILL.md) and [skills/install-context-atlas/SKILL.md](skills/install-context-atlas/SKILL.md) into `~/.agents/skills/` and any detected `~/.claude/skills`, `~/.codex/skills`, and T3 Antigravity skill folders (pass `-- --copy` to copy instead of symlinking, or `-- --dry-run` to preview).
+`npm run install:skills` は [skills/context-atlas/SKILL.md](skills/context-atlas/SKILL.md) と [skills/install-context-atlas/SKILL.md](skills/install-context-atlas/SKILL.md) を `~/.agents/skills/` および検出された `~/.claude/skills`・`~/.codex/skills`・T3 Antigravity のスキルディレクトリへリンクします（コピーしたい場合は `-- --copy`、事前確認は `-- --dry-run`）。
 
-Run against the bundled sample Context Atlas documents in `docs/context`:
+同梱のサンプル文書（`docs/context`）に対する CLI 実行例:
 
 ```sh
 node dist/adapters/cli/main.js list
@@ -47,32 +52,34 @@ node dist/adapters/cli/main.js render-html --out /tmp/context-view.html
 node dist/adapters/cli/main.js serve --port 4173
 ```
 
-## T3 Code setup
+## T3 Code での使い方
 
-### 1. Context Atlas in T3 Preview panel (auto-started via MCP or manual `serve`)
+### 1. T3 Preview パネルで開く（通常は手動 `serve` 不要）
 
-**Zero-setup via MCP (recommended):** When `context-manager` is registered as a T3 Code MCP server, calling `context_get_atlas` automatically starts a loopback Context Atlas viewer on an ephemeral port (isolated per project, closed automatically when the session ends) and returns `viewer: { port, url, path, fullUrl }`. The agent passes `{ target: { kind: "environment-port", port: viewer.port, path: viewer.path } }` directly to T3 `preview_open` with no manual `serve` command.
+**MCP による自動起動（推奨・`serve` 不要）:**
+T3 Code に `context-manager` MCP サーバーが登録されていれば、手動で `serve` を起動しておく必要はありません。エージェントが `context_get_atlas` を呼び出すと、ローカルループバックの空きポートで Context Atlas ビューアが自動起動され（プロジェクトごとに分離・セッション終了時に自動停止）、返却された `viewer: { port, url, path, fullUrl }` をそのまま T3 の `preview_open` に渡してパネル表示できます。
 
-**Manual start (optional):**
+**手動で固定ポート起動したい場合（任意）:**
+T3 Code を通さず通常のブラウザから常時閲覧したい場合だけ `serve` を使います。
 
 ```sh
 node <repo>/dist/adapters/cli/main.js serve --dir ./docs/context --port 4173
 ```
 
-Open the Preview panel in T3 Code (`Ctrl + Shift + J` on Linux/Windows, `Cmd + Shift + J` on Mac) and navigate to:
+T3 Code の Preview パネル（Linux/Windows: `Ctrl + Shift + J`、Mac: `Cmd + Shift + J`）またはブラウザで次を開きます。
 
 - `http://127.0.0.1:4173/`
-- Deep link to a document, ER entity, view mode, or tab:
+- 文書・ER エンティティ・表示モード・タブ指定のディープリンク:
   `http://127.0.0.1:4173/?doc=context-document-spec&entity=ContextDocument&mode=context&tab=er`
-  (`mode`: `context` | `logical` | `physical`, `tab`: `er` | `spec` | `backlinks` | `diagnostics`)
+  （`mode`: `context` | `logical` | `physical`、`tab`: `er` | `spec` | `backlinks` | `diagnostics`）
 
-To launch with one click from T3 Code, add the `serve` command above under the project's **Scripts** settings.
+T3 Code からワンクリック起動したい場合は、プロジェクトの **Scripts** 設定に上記 `serve` コマンドを登録しておけます。
 
-Security: binds to `127.0.0.1` only, validates localhost `Host`, sets a strict CSP, and on `POST /api/documents` enforces same-origin localhost `Origin`, `application/json` `Content-Type`, body size cap (`BODY_MAX_LENGTH + 32768`), and single-boundary Zod validation.
+セキュリティ設計: `127.0.0.1` のみにバインドし、localhost `Host` 検証・厳格な CSP を適用しています。`POST /api/documents` では同一オリジン localhost `Origin`・`application/json` `Content-Type`・ボディサイズ上限（`BODY_MAX_LENGTH + 32768`）・境界での単一 Zod 検証を強制します。
 
-### 2. MCP server and inline `html_render`
+### 2. MCP サーバー登録とインライン `html_render`
 
-Register the stdio MCP server in T3 Code via `t3_mcp_server_update` (use an absolute Node >=24 path if Node is managed by nvm):
+T3 Code への stdio MCP サーバー登録は `t3_mcp_server_update` で行います（nvm 環境では Node `>=24` の絶対パスを指定してください）。
 
 ```json
 {
@@ -81,21 +88,26 @@ Register the stdio MCP server in T3 Code via `t3_mcp_server_update` (use an abso
 }
 ```
 
-When `--dir` is omitted, the server reads `./docs/context` in the current project workspace (or `$CONTEXT_MANAGER_DIR`).
+`--dir` を省略した場合、現在のワークスペース直下の `./docs/context`（または環境変数 `CONTEXT_MANAGER_DIR`）を参照します。
 
-Exposed MCP tools:
+公開される MCP ツール:
 
-- `context_list_documents`
-- `context_get_document`
-- `context_get_atlas` (returns ER entities, edges, backlinks, diagnostics, and `/?doc=...&entity=...` paths)
-- `context_upsert_document`
-- `context_delete_document`
-- `context_render_t3_view` (returns `{ title, documentCount, selectedId, html, warnings }` for `html_preview` and `html_render`)
+- `context_list_documents` — 検索・フィルタ付き文書一覧
+- `context_get_document` — 文書本文を含む単体取得
+- `context_get_atlas` — ER エンティティ・辺・バックリンク・診断・自動起動ビューア URL を取得
+- `context_upsert_document` — 文書の作成・部分更新（楽観ロック対応）
+- `context_delete_document` — 文書の削除
+- `context_render_t3_view` — T3 の `html_preview` / `html_render` 用自己完結 HTML を生成
 
-## Verification
+## 検証・テスト
 
 ```sh
 npm run check
 ```
 
-`npm run check` runs `tsc --noEmit`, `node scripts/check-boundaries.mjs`, `vitest run`, and `tsc -p tsconfig.build.json`.
+`npm run check` は以下を一括実行します。
+
+- `tsc --noEmit`（型チェック）
+- `node scripts/check-boundaries.mjs`（依存境界・循環参照チェック）
+- `vitest run`（全ユニット・結合テスト）
+- `tsc -p tsconfig.build.json`（ビルド）
