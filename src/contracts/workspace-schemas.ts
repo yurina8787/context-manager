@@ -55,6 +55,20 @@ export const ProjectIdSchema = z
 
 export const ProjectNameSchema = z.string().trim().min(1).max(120);
 
+function isSafeHttpUrl(value: string): boolean {
+  if (/[\0\r\n]/.test(value)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname !== "";
+  } catch {
+    return false;
+  }
+}
+
+const ENV_VAR_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
+
 export const LocalProjectConfigSchema = z.strictObject({
   id: ProjectIdSchema,
   name: ProjectNameSchema,
@@ -92,7 +106,33 @@ export const GitProjectConfigSchema = z.strictObject({
 });
 export type GitProjectConfig = z.output<typeof GitProjectConfigSchema>;
 
-export const ProjectConfigSchema = z.discriminatedUnion("type", [LocalProjectConfigSchema, GitProjectConfigSchema]);
+export const RemoteProjectConfigSchema = z.strictObject({
+  id: ProjectIdSchema,
+  name: ProjectNameSchema,
+  type: z.literal("remote"),
+  url: z
+    .string()
+    .trim()
+    .min(1)
+    .max(1000)
+    .refine(isSafeHttpUrl, "Remote URL must be a valid http:// or https:// URL."),
+  remoteProject: ProjectIdSchema.optional(),
+  token: z.string().min(1).max(500).optional(),
+  tokenEnv: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(ENV_VAR_PATTERN, "Environment variable name must match ^[A-Z_][A-Z0-9_]*$.")
+    .optional(),
+});
+export type RemoteProjectConfig = z.output<typeof RemoteProjectConfigSchema>;
+
+export const ProjectConfigSchema = z.discriminatedUnion("type", [
+  LocalProjectConfigSchema,
+  GitProjectConfigSchema,
+  RemoteProjectConfigSchema,
+]);
 export type ProjectConfig = z.output<typeof ProjectConfigSchema>;
 
 export const WorkspaceConfigSchema = z

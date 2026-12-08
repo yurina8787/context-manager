@@ -170,7 +170,7 @@ function renderTopBar(
   const projectOptions = projects
     .map((proj) => {
       const selected = proj.id === activeProject?.id ? " selected" : "";
-      const prefix = proj.kind === "git" ? "[Git] " : "";
+      const prefix = proj.kind === "git" ? "[Git] " : proj.kind === "remote" ? "[Remote] " : "";
       return `<option value="${escapeHtml(proj.id)}"${selected}>${escapeHtml(`${prefix}${proj.name}`)}</option>`;
     })
     .join("");

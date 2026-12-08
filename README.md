@@ -27,7 +27,7 @@
 | `src/domain` | `src/domain` のみ | ブランド型、ER・Wiki リンク抽出、`buildContextAtlas`（レイアウト・バックリンク・診断グラフ）、安全な Markdown レンダラ、検索ランキング、T3 HTML レンダラ |
 | `src/contracts` | `zod`, `src/domain` | ID・タグ・検索クエリ・upsert・ビュー／アトラス要求の境界バリデーションスキーマ |
 | `src/app` | `src/domain`, `src/contracts` | 型安全なユースケース `ContextService`（`listDocuments` / `getDocument` / `getDocumentView` / `upsertDocument` / `deleteDocument` / `getAtlas` / `renderT3View`） |
-| `src/adapters` | 内側の層 + Node/SDK | `fs`（1文書1ファイル `<id>.md`・原子リネーム・ID単位ロック・部分破損耐性）、`git`（リモート Git 自動 clone・fast-forward pull 同期・任意 autoPush）、`config`（マルチプロジェクト設定・作業ディレクトリ／Git リモート自動判定）、`memory`、`mcp`、`http`（Context Atlas ライブビューア）、`cli` |
+| `src/adapters` | 内側の層 + Node/SDK | `fs`（1文書1ファイル `<id>.md`・原子リネーム・ID単位ロック・部分破損耐性）、`git`（リモート Git 自動 clone・fast-forward pull 同期・任意 autoPush）、`remote`（共有 Context Atlas サーバーへの HTTP/Bearer 接続）、`config`（マルチプロジェクト設定・作業ディレクトリ／Git リモート自動判定）、`memory`、`mcp`、`http`（Context Atlas ライブビューア・トークン認証）、`cli` |
 
 ## クイックスタート（初回セットアップ）
 
@@ -67,14 +67,34 @@ node dist/adapters/cli/main.js projects add-git \
   --id shared-specs --name "Shared Specs" \
   --repo git@github.com:org/specs.git --branch main --subdir docs/context
 
-# 登録済み一覧の確認 / 手動同期
+# リモートの共有 Context Atlas Web サーバーへ接続（トークンは環境変数参照を推奨）
+node dist/adapters/cli/main.js projects add-remote \
+  --id team-atlas --name "Team Atlas" \
+  --url https://atlas.example.com --remote-project shared-specs \
+  --token-env CONTEXT_ATLAS_TOKEN
+
+# 一覧確認 / 手動同期
 node dist/adapters/cli/main.js projects list
 node dist/adapters/cli/main.js projects sync
 ```
 
-- Web UI ではトップバーのプルダウンからプロジェクトを切り替えられ（URL: `/?project=shared-specs&doc=...&entity=...`）、Git ソース選択時は `同期` ボタンが表示されます。
-- 開発中に MCP（`context-manager mcp`）を起動すると、現在の作業ディレクトリや `git remote origin` から該当プロジェクトを自動選択し、必要に応じて他プロジェクトも `project` 引数で横断参照できます。
+- Web UI ではトップバーのプルダウンからプロジェクトを切り替えられ（URL: `/?project=shared-specs&doc=...&entity=...`）、Git / Remote ソース選択時は `同期` ボタンが表示されます。
+- 開発中に MCP（`context-manager mcp`）を起動すると、現在の作業ディレクトリや `git remote origin` から該当プロジェクトを自動選択し、必要に応じて他プロジェクトも `project` 引数で横断参照できます。`remote` プロジェクトでは `context_get_atlas` が共有 Web アプリの直接リンク（`remoteWebUrl`）も返します。
 - `--auto-push` を付けて登録した Git プロジェクトは、UI・CLI・MCP からの保存時に自動で commit & push します。
+
+### 常駐 Web アプリとして公開・共有する（VPS / Tailscale 等）
+
+デフォルトでは `127.0.0.1` のみ待受ですが、`--host`・`--allow-host`・`--token`（または環境変数 `CONTEXT_MANAGER_ALLOWED_HOSTS` / `CONTEXT_MANAGER_TOKEN`）を指定すると、VPS や Tailscale 上に常駐する共有 Context Atlas Web アプリとして運用できます。
+
+```sh
+CONTEXT_MANAGER_TOKEN="your-long-secret-token" \
+node dist/adapters/cli/main.js serve \
+  --host 0.0.0.0 --port 4173 \
+  --allow-host atlas.example.com
+```
+
+- ブラウザからのアクセス時はサインイン画面（トークン入力 → `HttpOnly; SameSite=Lax` セッション Cookie）を表示します。
+- CLI / MCP（`type: "remote"`）からは `Authorization: Bearer <token>` で安全に接続できます。
 
 ## T3 Code での使い方
 

@@ -2,7 +2,7 @@ import type { ProjectId } from "../contracts/workspace-schemas.js";
 import { type Result, err, notFound, ok } from "../domain/types.js";
 import type { ContextService } from "./context-service.js";
 
-export type ProjectSourceKind = "local" | "git";
+export type ProjectSourceKind = "local" | "git" | "remote";
 
 export interface SyncOutcome {
   readonly projectId: ProjectId;
@@ -20,6 +20,8 @@ export interface ProjectSummary {
   readonly syncable: boolean;
   readonly autoPush?: boolean;
   readonly branch?: string;
+  readonly remoteBaseUrl?: string;
+  readonly remoteProjectId?: ProjectId;
 }
 
 export interface ProjectEntry extends ProjectSummary {
@@ -71,7 +73,7 @@ export class WorkspaceRegistry {
   }
 
   listProjects(): readonly ProjectSummary[] {
-    return this.#order.map(({ id, name, kind, location, syncable, autoPush, branch }) => ({
+    return this.#order.map(({ id, name, kind, location, syncable, autoPush, branch, remoteBaseUrl, remoteProjectId }) => ({
       id,
       name,
       kind,
@@ -79,6 +81,8 @@ export class WorkspaceRegistry {
       syncable,
       ...(autoPush !== undefined ? { autoPush } : {}),
       ...(branch !== undefined ? { branch } : {}),
+      ...(remoteBaseUrl !== undefined ? { remoteBaseUrl } : {}),
+      ...(remoteProjectId !== undefined ? { remoteProjectId } : {}),
     }));
   }
 

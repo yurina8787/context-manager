@@ -244,10 +244,31 @@ function formatAtlasResponse(
     const qs = params.toString();
     return qs === "" ? "/" : `/?${qs}`;
   };
+  const remoteWebUrlFor = (docId?: string, entity?: string): string | undefined => {
+    if (activeProject.remoteBaseUrl === undefined) {
+      return undefined;
+    }
+    const params = new URLSearchParams();
+    if (activeProject.remoteProjectId !== undefined) {
+      params.set("project", activeProject.remoteProjectId);
+    }
+    if (docId !== undefined) {
+      params.set("doc", docId);
+    }
+    if (entity !== undefined) {
+      params.set("entity", entity);
+    }
+    const qs = params.toString();
+    return new URL(qs === "" ? "/" : `/?${qs}`, activeProject.remoteBaseUrl).href;
+  };
   const selectedViewerPath =
     snapshot.selectedId !== null
       ? viewerPathFor(snapshot.selectedId, snapshot.selectedEntity ?? undefined)
       : viewerPathFor();
+  const remoteWebUrl =
+    snapshot.selectedId !== null
+      ? remoteWebUrlFor(snapshot.selectedId, snapshot.selectedEntity ?? undefined)
+      : remoteWebUrlFor();
   const viewer =
     viewerEndpoint !== undefined
       ? {
@@ -266,6 +287,8 @@ function formatAtlasResponse(
     syncable: activeProject.syncable,
     ...(activeProject.autoPush !== undefined ? { autoPush: activeProject.autoPush } : {}),
     ...(activeProject.branch !== undefined ? { branch: activeProject.branch } : {}),
+    ...(activeProject.remoteBaseUrl !== undefined ? { remoteBaseUrl: activeProject.remoteBaseUrl } : {}),
+    ...(activeProject.remoteProjectId !== undefined ? { remoteProjectId: activeProject.remoteProjectId } : {}),
   };
 
   return {
@@ -275,6 +298,7 @@ function formatAtlasResponse(
     selectedId: snapshot.selectedId,
     selectedEntity: snapshot.selectedEntity,
     selectedViewerPath,
+    ...(remoteWebUrl !== undefined ? { remoteWebUrl } : {}),
     ...(viewer !== undefined ? { viewer } : {}),
     ...(viewerError !== undefined ? { viewerError } : {}),
     documents: snapshot.documents.map((item) => ({

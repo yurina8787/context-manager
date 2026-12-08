@@ -122,6 +122,10 @@ export class ContextService {
     });
   }
 
+  async listFullDocuments(): Promise<Result<{ readonly documents: readonly ContextDocument[]; readonly warnings: readonly DocumentWarning[] }>> {
+    return this.#repository.list();
+  }
+
   async getDocument(id: DocumentId): Promise<Result<ContextDocument>> {
     return this.#repository.getById(id);
   }

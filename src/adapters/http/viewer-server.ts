@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { type FSWatcher, existsSync, watch } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
@@ -13,15 +14,19 @@ import {
   parseUpsertDocumentInput,
 } from "../../contracts/schemas.js";
 import { type ProjectId, parseProjectId } from "../../contracts/workspace-schemas.js";
+import { escapeHtml } from "../../domain/html.js";
 import { BODY_MAX_LENGTH, type DomainError, type Result } from "../../domain/types.js";
 import { type AtlasDetailTab, type AtlasViewMode, renderViewerPage } from "./viewer-page.js";
 
 export const VIEWER_HOST = "127.0.0.1";
-const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const BASE_ALLOWED_HOSTNAMES = ["127.0.0.1", "localhost", "[::1]"] as const;
 const CHANGE_DEBOUNCE_MS = 100;
 const HEARTBEAT_MS = 25_000;
 export const MAX_POST_BODY_BYTES = BODY_MAX_LENGTH + 32_768;
+const MAX_AUTH_BODY_BYTES = 4_096;
 const SYNC_ROUTE = /^\/api\/projects\/([^/]+)\/sync$/;
+const DOC_ROUTE = /^\/api\/documents\/([^/]+)$/;
+const SESSION_COOKIE_NAME = "cm_session";
 
 const PAGE_CSP = [
   "default-src 'none'",
@@ -40,20 +45,29 @@ const STATUS_BY_KIND: Readonly<Record<DomainError["kind"], number>> = {
   io_error: 500,
 };
 
+export interface ViewerHostingOptions {
+  /** Bind address (defaults to 127.0.0.1). */
+  readonly host?: string;
+  /** Additional Host header hostnames allowed (or "*" behind a trusted reverse proxy). */
+  readonly allowedHosts?: readonly string[];
+  /** Optional Bearer / browser-session token required for all endpoints except /api/health and /api/auth/login. */
+  readonly authToken?: string;
+}
+
 export type ViewerServerOptions =
-  | {
+  | (ViewerHostingOptions & {
       readonly service: ContextService;
       /** Directory watched for changes; created if missing. */
       readonly docsDir: string;
       readonly title?: string;
-    }
-  | {
+    })
+  | (ViewerHostingOptions & {
       readonly registry: WorkspaceRegistry;
       readonly title?: string;
-    };
+    });
 
 export interface ViewerServer {
-  /** Binds to 127.0.0.1; pass 0 for an ephemeral port. */
+  /** Binds to configured host (default 127.0.0.1); pass 0 for an ephemeral port. */
   listen(port?: number): Promise<{ readonly url: string; readonly port: number }>;
   close(): Promise<void>;
 }
@@ -70,6 +84,22 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
           watchDir: path.resolve(options.docsDir),
         });
   const title = options.title ?? "Context Atlas";
+  const bindHost = options.host !== undefined && options.host.trim() !== "" ? options.host.trim() : VIEWER_HOST;
+  const allowAnyHost = (options.allowedHosts ?? []).some((h) => h.trim() === "*");
+  const allowedHostnames = new Set<string>(BASE_ALLOWED_HOSTNAMES);
+  if (bindHost !== "0.0.0.0" && bindHost !== "::") {
+    allowedHostnames.add(normalizeHostname(bindHost));
+  }
+  for (const extra of options.allowedHosts ?? []) {
+    const trimmed = extra.trim();
+    if (trimmed !== "" && trimmed !== "*") {
+      allowedHostnames.add(normalizeHostname(trimmed));
+    }
+  }
+
+  const rawAuthToken = options.authToken !== undefined && options.authToken.length > 0 ? options.authToken : undefined;
+  const authVerifier = rawAuthToken !== undefined ? createTokenVerifier(rawAuthToken) : undefined;
+
   const clients = new Set<ServerResponse>();
   const watchers = new Map<string, FSWatcher>();
   let version = 0;
@@ -123,7 +153,96 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
     return parsed.ok ? registry.resolve(parsed.value) : parsed;
   };
 
+  const checkOrigin = (request: IncomingMessage): boolean =>
+    isAllowedOrigin(request.headers.origin, request.headers.host, allowedHostnames, allowAnyHost);
+
   const routes = async (request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> => {
+    if (url.pathname === "/api/health") {
+      sendJson(
+        response,
+        200,
+        authVerifier !== undefined ? { status: "ok", authRequired: true } : { status: "ok", version },
+      );
+      return;
+    }
+
+    if (url.pathname === "/favicon.ico") {
+      response.writeHead(204).end();
+      return;
+    }
+
+    if (url.pathname === "/api/auth/login" && request.method === "POST") {
+      if (authVerifier === undefined) {
+        sendJson(response, 200, { ok: true, authRequired: false });
+        return;
+      }
+      if (!checkOrigin(request)) {
+        sendJson(response, 403, { error: { kind: "forbidden", message: "Cross-origin requests are not allowed." } });
+        return;
+      }
+      if (!isJsonContentType(request.headers["content-type"])) {
+        sendJson(response, 415, { error: { kind: "unsupported_media_type", message: "Content-Type must be application/json." } });
+        return;
+      }
+      const rawBody = await readBodyLimited(request, MAX_AUTH_BODY_BYTES);
+      if (!rawBody.ok) {
+        sendJson(response, 413, { error: { kind: "payload_too_large", message: "Login payload too large." } });
+        return;
+      }
+      let token = "";
+      try {
+        const body = JSON.parse(rawBody.body) as { token?: unknown };
+        token = typeof body.token === "string" ? body.token : "";
+      } catch {
+        sendJson(response, 400, { error: { kind: "validation_error", message: "Request body must be valid JSON.", issues: [] } });
+        return;
+      }
+      if (!authVerifier.matchesToken(token)) {
+        sendJson(response, 401, { error: { kind: "unauthorized", message: "Invalid access token." } });
+        return;
+      }
+      const secureFlag = request.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
+      sendJson(
+        response,
+        200,
+        { ok: true },
+        {
+          "set-cookie": `${SESSION_COOKIE_NAME}=${authVerifier.sessionCookieValue}; HttpOnly; SameSite=Lax; Path=/${secureFlag}`,
+        },
+      );
+      return;
+    }
+
+    if (url.pathname === "/api/auth/logout" && request.method === "POST") {
+      if (!checkOrigin(request)) {
+        sendJson(response, 403, { error: { kind: "forbidden", message: "Cross-origin requests are not allowed." } });
+        return;
+      }
+      sendJson(
+        response,
+        200,
+        { ok: true },
+        { "set-cookie": `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0` },
+      );
+      return;
+    }
+
+    if (authVerifier !== undefined && !authVerifier.isAuthorized(request)) {
+      if (url.pathname === "/") {
+        send(response, 401, "text/html; charset=utf-8", renderAuthLoginPage(title), {
+          "content-security-policy": PAGE_CSP,
+        });
+        return;
+      }
+      sendJson(
+        response,
+        401,
+        { error: { kind: "unauthorized", message: "Authentication required." } },
+        { "www-authenticate": 'Bearer realm="Context Atlas"' },
+      );
+      return;
+    }
+
     if (url.pathname === "/") {
       const projectResult = resolveProject(url.searchParams);
       const initialMode = parseViewMode(url.searchParams.get("mode"));
@@ -184,10 +303,7 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       });
       return;
     }
-    if (url.pathname === "/api/health") {
-      sendJson(response, 200, { status: "ok", version });
-      return;
-    }
+
     if (url.pathname === "/api/projects") {
       sendJson(response, 200, {
         defaultProjectId: registry.defaultProjectId,
@@ -195,9 +311,10 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       });
       return;
     }
+
     const syncMatch = SYNC_ROUTE.exec(url.pathname);
     if (syncMatch !== null && request.method === "POST") {
-      if (!isAllowedOrigin(request.headers.origin, request.headers.host)) {
+      if (!checkOrigin(request)) {
         sendJson(response, 403, { error: { kind: "forbidden", message: "Cross-origin requests are not allowed." } });
         return;
       }
@@ -224,6 +341,7 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       sendResult(response, outcome);
       return;
     }
+
     if (url.pathname === "/api/events") {
       response.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
@@ -236,6 +354,7 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       request.on("close", () => clients.delete(response));
       return;
     }
+
     if (url.pathname === "/api/atlas") {
       const projectResult = resolveProject(url.searchParams);
       if (!projectResult.ok) {
@@ -248,6 +367,7 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       sendResult(response, result);
       return;
     }
+
     if (url.pathname === "/api/documents") {
       const projectResult = resolveProject(url.searchParams);
       if (!projectResult.ok) {
@@ -255,17 +375,22 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
         return;
       }
       if (request.method === "POST") {
-        await handlePostDocument(request, response, projectResult.value.service, () =>
+        await handlePostDocument(request, response, projectResult.value.service, checkOrigin, () =>
           onFileChange(projectResult.value.id),
         );
         attachWatcher(projectResult.value);
+        return;
+      }
+      if (url.searchParams.get("full") === "1") {
+        sendResult(response, await projectResult.value.service.listFullDocuments());
         return;
       }
       const query = parseDocumentQueryInput(queryInput(url.searchParams));
       sendResult(response, query.ok ? await projectResult.value.service.listDocuments(query.value) : query);
       return;
     }
-    const match = /^\/api\/documents\/([^/]+)$/.exec(url.pathname);
+
+    const match = DOC_ROUTE.exec(url.pathname);
     if (match !== null) {
       const projectResult = resolveProject(url.searchParams);
       if (!projectResult.ok) {
@@ -280,29 +405,47 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
         return;
       }
       const parsedId = parseDocumentId(rawId);
+      if (request.method === "DELETE") {
+        if (!checkOrigin(request)) {
+          sendJson(response, 403, { error: { kind: "forbidden", message: "Cross-origin requests are not allowed." } });
+          return;
+        }
+        if (!parsedId.ok) {
+          sendResult(response, parsedId);
+          return;
+        }
+        const deleted = await projectResult.value.service.deleteDocument(parsedId.value);
+        if (deleted.ok) {
+          onFileChange(projectResult.value.id);
+        }
+        sendResult(response, deleted);
+        return;
+      }
       sendResult(response, parsedId.ok ? await projectResult.value.service.getDocumentView(parsedId.value) : parsedId);
       return;
     }
-    if (url.pathname === "/favicon.ico") {
-      response.writeHead(204).end();
-      return;
-    }
+
     sendJson(response, 404, { error: { kind: "not_found", message: `No route for ${url.pathname}.` } });
   };
 
   const server: Server = createServer((request, response) => {
-    if (!isAllowedHost(request.headers.host)) {
-      sendJson(response, 403, { error: { kind: "forbidden", message: "The viewer only answers to localhost." } });
+    if (!isAllowedHost(request.headers.host, allowedHostnames, allowAnyHost)) {
+      sendJson(response, 403, { error: { kind: "forbidden", message: "Host header is not allowed." } });
       return;
     }
     const url = new URL(request.url ?? "/", "http://localhost");
     const isSyncPost = SYNC_ROUTE.test(url.pathname);
-    const allowsPost = url.pathname === "/api/documents" || isSyncPost;
+    const isAuthPost = url.pathname === "/api/auth/login" || url.pathname === "/api/auth/logout";
+    const isDocItem = DOC_ROUTE.test(url.pathname);
+    const allowsPost = url.pathname === "/api/documents" || isSyncPost || isAuthPost;
+    const method = request.method ?? "";
     const allowedMethod =
-      (isSyncPost && request.method === "POST") ||
-      (!isSyncPost && (request.method === "GET" || request.method === "HEAD" || (allowsPost && request.method === "POST")));
+      ((isSyncPost || isAuthPost) && method === "POST") ||
+      (isDocItem && (method === "GET" || method === "HEAD" || method === "DELETE")) ||
+      (!isSyncPost && !isAuthPost && !isDocItem && (method === "GET" || method === "HEAD" || (allowsPost && method === "POST")));
     if (!allowedMethod) {
-      const allowHeader = isSyncPost ? "POST" : allowsPost ? "GET, HEAD, POST" : "GET, HEAD";
+      const allowHeader =
+        isSyncPost || isAuthPost ? "POST" : isDocItem ? "GET, HEAD, DELETE" : allowsPost ? "GET, HEAD, POST" : "GET, HEAD";
       sendJson(
         response,
         405,
@@ -338,13 +481,15 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       heartbeat.unref();
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
-        server.listen(port, VIEWER_HOST, () => {
+        server.listen(port, bindHost, () => {
           server.off("error", reject);
           resolve();
         });
       });
       const address = server.address() as AddressInfo;
-      return { url: `http://${VIEWER_HOST}:${address.port}/`, port: address.port };
+      const displayHost = bindHost === "0.0.0.0" || bindHost === "::" ? VIEWER_HOST : bindHost;
+      const formattedHost = displayHost.includes(":") && !displayHost.startsWith("[") ? `[${displayHost}]` : displayHost;
+      return { url: `http://${formattedHost}:${address.port}/`, port: address.port };
     },
 
     async close() {
@@ -369,13 +514,118 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
   };
 }
 
+function createTokenVerifier(secret: string) {
+  const expectedDigest = sha256(secret);
+  const sessionCookieValue = sha256(`cm-session:${secret}`).toString("hex");
+  const expectedCookieDigest = sha256(sessionCookieValue);
+
+  const matchesToken = (candidate: string): boolean => timingSafeEqual(sha256(candidate), expectedDigest);
+  const matchesCookie = (candidate: string): boolean => timingSafeEqual(sha256(candidate), expectedCookieDigest);
+
+  const isAuthorized = (request: IncomingMessage): boolean => {
+    const authHeader = request.headers.authorization;
+    if (typeof authHeader === "string") {
+      const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+      if (match !== null && matchesToken(match[1] ?? "")) {
+        return true;
+      }
+    }
+    const cookieHeader = request.headers.cookie;
+    if (typeof cookieHeader === "string") {
+      for (const pair of cookieHeader.split(";")) {
+        const idx = pair.indexOf("=");
+        if (idx <= 0) continue;
+        const name = pair.slice(0, idx).trim();
+        const value = pair.slice(idx + 1).trim();
+        if (name === SESSION_COOKIE_NAME && matchesCookie(value)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  return { matchesToken, sessionCookieValue, isAuthorized };
+}
+
+function sha256(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
+
+function renderAuthLoginPage(title: string): string {
+  return `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(title)} — サインイン</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0d1117; color: #e6edf3; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; padding: 16px; }
+  .card { width: min(400px, 100%); background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 22px; }
+  h1 { margin: 0 0 8px; font-size: 18px; }
+  p { margin: 0 0 16px; font-size: 13px; color: #8b949e; line-height: 1.5; }
+  label { display: grid; gap: 6px; font-size: 12.5px; color: #c9d1d9; margin-bottom: 14px; }
+  input { font: inherit; font-family: ui-monospace, monospace; font-size: 13px; padding: 9px 10px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; width: 100%; }
+  button { width: 100%; font: inherit; font-weight: 600; padding: 9px 14px; border-radius: 8px; border: 0; background: #38bdf8; color: #06131d; cursor: pointer; }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  .err { margin-top: 10px; font-size: 12.5px; color: #fda4af; }
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>${escapeHtml(title)}</h1>
+  <p>このサーバーはアクセストークンで保護されています。トークンを入力してサインインしてください。</p>
+  <form data-auth-form>
+    <label>アクセストークン<input type="password" name="token" autocomplete="current-password" required autofocus></label>
+    <button type="submit">サインイン</button>
+    <div class="err" role="alert" hidden data-auth-error></div>
+  </form>
+</main>
+<script>
+(() => {
+  const form = document.querySelector("[data-auth-form]");
+  const errEl = document.querySelector("[data-auth-error]");
+  if (!form) return;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+    const btn = form.querySelector("button");
+    const token = form.querySelector('input[name="token"]').value;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (errEl) { errEl.textContent = (data.error && data.error.message) || "認証に失敗しました。"; errEl.hidden = false; }
+        return;
+      }
+      location.reload();
+    } catch (err) {
+      if (errEl) { errEl.textContent = String(err); errEl.hidden = false; }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>`;
+}
+
 async function handlePostDocument(
   request: IncomingMessage,
   response: ServerResponse,
   service: ContextService,
+  checkOrigin: (request: IncomingMessage) => boolean,
   onMutation: () => void,
 ): Promise<void> {
-  if (!isAllowedOrigin(request.headers.origin, request.headers.host)) {
+  if (!checkOrigin(request)) {
     sendJson(response, 403, { error: { kind: "forbidden", message: "Cross-origin requests are not allowed." } });
     return;
   }
@@ -498,18 +748,32 @@ function atlasQueryInput(params: URLSearchParams): Record<string, unknown> {
   return input;
 }
 
-function isAllowedHost(host: string | undefined): boolean {
+function normalizeHostname(raw: string): string {
+  const lower = raw.toLowerCase();
+  if (lower.includes(":") && !lower.startsWith("[")) {
+    return `[${lower}]`;
+  }
+  return lower;
+}
+
+function isAllowedHost(host: string | undefined, allowedHostnames: ReadonlySet<string>, allowAnyHost: boolean): boolean {
   if (host === undefined) {
     return false;
   }
   try {
-    return ALLOWED_HOSTNAMES.has(new URL(`http://${host}`).hostname);
+    const parsed = new URL(`http://${host}`);
+    return allowAnyHost || allowedHostnames.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
 }
 
-function isAllowedOrigin(origin: string | undefined, host: string | undefined): boolean {
+function isAllowedOrigin(
+  origin: string | undefined,
+  host: string | undefined,
+  allowedHostnames: ReadonlySet<string>,
+  allowAnyHost: boolean,
+): boolean {
   if (origin === undefined) {
     return true;
   }
@@ -520,9 +784,9 @@ function isAllowedOrigin(origin: string | undefined, host: string | undefined): 
     const parsedOrigin = new URL(origin);
     const parsedHost = new URL(`http://${host}`);
     return (
-      parsedOrigin.protocol === "http:" &&
-      ALLOWED_HOSTNAMES.has(parsedOrigin.hostname) &&
-      parsedOrigin.host === parsedHost.host
+      (parsedOrigin.protocol === "http:" || parsedOrigin.protocol === "https:") &&
+      (allowAnyHost || allowedHostnames.has(parsedOrigin.hostname.toLowerCase())) &&
+      parsedOrigin.host.toLowerCase() === parsedHost.host.toLowerCase()
     );
   } catch {
     return false;

@@ -36,6 +36,7 @@ import { FileDocumentRepository } from "../fs/file-document-repository.js";
 import { GitDocumentRepository } from "../git/git-document-repository.js";
 import { createViewerServer, type ViewerServer } from "../http/viewer-server.js";
 import { serveMcpOverStdio, type ViewerEndpoint } from "../mcp/server.js";
+import { RemoteHttpDocumentRepository } from "../remote/remote-http-document-repository.js";
 
 const DEFAULT_DIR = "docs/context";
 const DEFAULT_PORT = 4173;
@@ -52,11 +53,13 @@ Commands:
   delete <id>         Delete a document
   render-html         Render the T3 html_render page   [--out file] [--selected id] [--title t]
                       [--query q] [--category c] [--status s] [--tag t]... [--limit n] [--json]
-  serve               Start the live local viewer on 127.0.0.1   [--port n] (default ${DEFAULT_PORT}, 0 = random)
+  serve               Start the live viewer   [--port n] [--host ip] [--allow-host host]... [--token secret]
+                      (default host 127.0.0.1, port ${DEFAULT_PORT}; env: CONTEXT_MANAGER_ALLOWED_HOSTS, CONTEXT_MANAGER_TOKEN)
   mcp                 Run the MCP server over stdio (auto-starts local viewer on context_get_atlas; [--port n], default 0)
-  projects [action]   Manage multi-project config (list | add-local | add-git | remove <id> | sync [<id>])
-                      add-local: --id <id> --name <name> --dir <path> [--default]
-                      add-git:   --id <id> --name <name> --repo <url> [--branch ref] [--subdir path] [--auto-push] [--cache-dir path] [--default]
+  projects [action]   Manage multi-project config (list | add-local | add-git | add-remote | remove <id> | sync [<id>])
+                      add-local:  --id <id> --name <name> --dir <path> [--default]
+                      add-git:    --id <id> --name <name> --repo <url> [--branch ref] [--subdir path] [--auto-push] [--cache-dir path] [--default]
+                      add-remote: --id <id> --name <name> --url <http(s)-url> [--remote-project id] [--token secret | --token-env ENV] [--default]
 
 Options:
   --dir <path>        Single documents directory (bypasses workspace config unless --config is set)
@@ -82,6 +85,12 @@ const OPTIONS = {
   subdir: { type: "string" },
   "cache-dir": { type: "string" },
   "auto-push": { type: "boolean" },
+  url: { type: "string" },
+  "remote-project": { type: "string" },
+  token: { type: "string" },
+  "token-env": { type: "string" },
+  host: { type: "string" },
+  "allow-host": { type: "string", multiple: true },
   default: { type: "boolean" },
   title: { type: "string" },
   summary: { type: "string" },
@@ -251,6 +260,29 @@ function createProjectEntry(project: ProjectConfig): ProjectEntry {
     };
   }
 
+  if (project.type === "remote") {
+    const resolvedToken =
+      project.token ?? (project.tokenEnv !== undefined ? process.env[project.tokenEnv] : undefined);
+    const remoteRepo = new RemoteHttpDocumentRepository({
+      projectId: project.id,
+      baseUrl: project.url,
+      ...(project.remoteProject !== undefined ? { remoteProject: project.remoteProject } : {}),
+      ...(resolvedToken !== undefined && resolvedToken !== "" ? { token: resolvedToken } : {}),
+    });
+    const remoteSuffix = project.remoteProject !== undefined ? ` (project: ${project.remoteProject})` : "";
+    return {
+      id: project.id,
+      name: project.name,
+      kind: "remote",
+      location: `${project.url}${remoteSuffix}`,
+      syncable: true,
+      remoteBaseUrl: project.url,
+      ...(project.remoteProject !== undefined ? { remoteProjectId: project.remoteProject } : {}),
+      service: new ContextService({ repository: remoteRepo, clock: systemClock }),
+      sync: () => remoteRepo.sync(),
+    };
+  }
+
   const cacheDir = resolveGitCacheDir(project);
   const docsDir = path.resolve(cacheDir, project.subdir ?? DEFAULT_DIR);
   const gitRepo = new GitDocumentRepository({
@@ -299,14 +331,19 @@ async function handleProjectsCommand(rest: readonly string[], values: Values): P
     const width = Math.max(2, ...config.projects.map((p) => p.id.length));
     const lines = config.projects.map((p) => {
       const mark = config.defaultProject === p.id ? "*" : " ";
-      const target = p.type === "local" ? p.dir : `${p.repo}${p.subdir ? ` (${p.subdir})` : ""}`;
-      return `${mark} ${p.id.padEnd(width)}  ${p.type.padEnd(5)}  ${p.name}  -> ${target}`;
+      const target =
+        p.type === "local"
+          ? p.dir
+          : p.type === "git"
+            ? `${p.repo}${p.subdir ? ` (${p.subdir})` : ""}`
+            : `${p.url}${p.remoteProject ? ` (project: ${p.remoteProject})` : ""}`;
+      return `${mark} ${p.id.padEnd(width)}  ${p.type.padEnd(6)}  ${p.name}  -> ${target}`;
     });
     process.stdout.write(`${lines.join("\n")}\n`);
     return 0;
   }
 
-  if (action === "add-local" || action === "add-git") {
+  if (action === "add-local" || action === "add-git" || action === "add-remote") {
     const loaded = await loadWorkspaceConfig(values.config);
     const current: WorkspaceConfig = loaded.ok && loaded.value !== null ? loaded.value.config : { projects: [] };
     if (!loaded.ok && loaded.error.kind !== "not_found") {
@@ -321,16 +358,26 @@ async function handleProjectsCommand(rest: readonly string[], values: Values): P
             type: "local",
             dir: values.dir !== undefined ? path.resolve(values.dir) : undefined,
           }
-        : {
-            id: values.id,
-            name: values.name ?? values.id,
-            type: "git",
-            repo: values.repo,
-            ...(values.branch !== undefined ? { branch: values.branch } : {}),
-            ...(values.subdir !== undefined ? { subdir: values.subdir } : {}),
-            ...(values["auto-push"] === true ? { autoPush: true } : {}),
-            ...(values["cache-dir"] !== undefined ? { cacheDir: path.resolve(values["cache-dir"]) } : {}),
-          };
+        : action === "add-git"
+          ? {
+              id: values.id,
+              name: values.name ?? values.id,
+              type: "git",
+              repo: values.repo,
+              ...(values.branch !== undefined ? { branch: values.branch } : {}),
+              ...(values.subdir !== undefined ? { subdir: values.subdir } : {}),
+              ...(values["auto-push"] === true ? { autoPush: true } : {}),
+              ...(values["cache-dir"] !== undefined ? { cacheDir: path.resolve(values["cache-dir"]) } : {}),
+            }
+          : {
+              id: values.id,
+              name: values.name ?? values.id,
+              type: "remote",
+              url: values.url,
+              ...(values["remote-project"] !== undefined ? { remoteProject: values["remote-project"] } : {}),
+              ...(values.token !== undefined ? { token: values.token } : {}),
+              ...(values["token-env"] !== undefined ? { tokenEnv: values["token-env"] } : {}),
+            };
 
     const parsedProject = parseProjectConfig(rawProject);
     if (!parsedProject.ok) {
@@ -429,7 +476,9 @@ async function handleProjectsCommand(rest: readonly string[], values: Values): P
     return 0;
   }
 
-  throw new UsageError(`Unknown projects action "${action}". Expected list, add-local, add-git, remove, or sync.`);
+  throw new UsageError(
+    `Unknown projects action "${action}". Expected list, add-local, add-git, add-remote, remove, or sync.`,
+  );
 }
 
 async function init(service: ContextService, docsDir: string): Promise<number> {
@@ -577,14 +626,28 @@ async function serve(registry: WorkspaceRegistry, values: Values): Promise<numbe
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
     throw new UsageError(`Invalid port "${values.port}".`);
   }
-  const viewer = createViewerServer({ registry });
+  const envAllowedHosts = (process.env.CONTEXT_MANAGER_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((h) => h.trim())
+    .filter(Boolean);
+  const allowedHosts = [...envAllowedHosts, ...(values["allow-host"] ?? [])];
+  const authToken = values.token ?? (process.env.CONTEXT_MANAGER_TOKEN || undefined);
+  const host = values.host;
+
+  const viewer = createViewerServer({
+    registry,
+    ...(host !== undefined ? { host } : {}),
+    ...(allowedHosts.length > 0 ? { allowedHosts } : {}),
+    ...(authToken !== undefined ? { authToken } : {}),
+  });
   const { url } = await viewer.listen(port);
   const projects = registry.listProjects();
   const label =
     projects.length === 1
       ? `watching ${projects[0]!.location}`
       : `${projects.length} projects (default: ${registry.defaultProjectId})`;
-  process.stdout.write(`Viewer running at ${url} (${label})\n`);
+  const authLabel = authToken !== undefined ? ", auth: token" : "";
+  process.stdout.write(`Viewer running at ${url} (${label}${authLabel})\n`);
   await new Promise<void>((resolve) => {
     const stop = () => {
       void viewer.close().finally(resolve);
