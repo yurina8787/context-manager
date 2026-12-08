@@ -23,7 +23,8 @@ Use the `context-manager` MCP server to manage Markdown specs and ER diagrams in
      }
    }
    ```
-   - Optional query params on `path`: `mode=context|logical|physical` and `tab=er|spec|backlinks|diagnostics`.
+   - Canonical paths are `/projects/<projectId>` and `/projects/<projectId>/docs/<docId>`.
+   - Optional non-default query hints on `path`: `entity=<EntityName>`, `mode=logical|physical`, and `tab=er|backlinks|diagnostics`.
    - Leave the opened preview tab open so the user can inspect and interact with it.
 
 ## 2. Show an inline snapshot in chat
@@ -40,6 +41,7 @@ Use `context_upsert_document` (one file per document in `./docs/context/<id>.md`
 - **Categories:** `spec`, `skill`, `decision`, `architecture`, `guide`, `reference`, `note`.
 - **Wiki links:** Reference other documents by stable kebab-case ID (`[[doc-id]]` or `[[doc-id|Label]]`) so automatic backlinks and broken-link diagnostics work.
 - **Decision callouts:** Start a blockquote with `> [!DECIDED]` (or `> [!NOTE]`, `> [!WARNING]`).
+- **Mermaid diagrams:** Add fenced ```` ```mermaid ```` blocks (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, use-case subgraphs, etc.). Context Atlas renders them offline via the self-hosted Mermaid bundle (`securityLevel: "strict"`) both inline in the `仕様` tab and in the wide center `図表` canvas with zoom modal and syntax-error source fallback.
 - **ER definitions:** Add a fenced ` ```er ` JSON block containing an entity object or array:
   ```er
   {

@@ -119,8 +119,12 @@ describe("viewer server", () => {
     expect(url).toBe(`http://127.0.0.1:${port}/`);
   });
 
-  it("serves the interactive viewer page with theme toggle, live refresh and rendered documents", async () => {
+  it("redirects single-project / to /projects/default and serves the interactive viewer page with project-scoped links", async () => {
     const { url } = await start();
+
+    const redirectRes = await fetch(url, { redirect: "manual" });
+    expect(redirectRes.status).toBe(302);
+    expect(redirectRes.headers.get("location")).toBe("/projects/default");
 
     const response = await fetch(url);
     const html = await response.text();
@@ -134,9 +138,121 @@ describe("viewer server", () => {
     expect(html).toContain("data-cm-root");
     expect(html).toContain("data-cm-search");
     expect(html).toContain('data-cm-filter="category"');
-    expect(html).toContain("/api/events");
+    expect(html).toContain('href="/projects/default/docs/architecture-overview"');
+    expect(html).toContain('apiUrl("/events")');
     expect(html).toContain('<a href="#architecture-overview--domain" data-cm-toc>Domain</a>');
     expect(html).toContain('<h2 id="architecture-overview--adapters">Adapters</h2>');
+  });
+
+  it("serves /projects hub, /projects/:id/docs/:docId permalinks, 404 on unknown project/doc, and project-scoped SSE isolation", async () => {
+    const dirA = path.join(makeTempDir(), "alpha");
+    const dirB = path.join(makeTempDir(), "beta");
+    const clock = new FakeClock();
+    const serviceA = new ContextService({ repository: new FileDocumentRepository(dirA), clock });
+    const serviceB = new ContextService({ repository: new FileDocumentRepository(dirB), clock });
+    await serviceA.upsertDocument({ id: documentId("alpha-doc"), title: "Alpha Doc", category: "spec", body: "Alpha body" });
+    await serviceB.upsertDocument({ id: documentId("beta-doc"), title: "Beta Doc", category: "spec", body: "Beta body" });
+
+    const { WorkspaceRegistry } = await import("../../src/app/workspace-registry.js");
+    const registry = new WorkspaceRegistry({
+      defaultProjectId: "alpha" as import("../../src/contracts/workspace-schemas.js").ProjectId,
+      projects: [
+        {
+          id: "alpha" as import("../../src/contracts/workspace-schemas.js").ProjectId,
+          name: "Alpha Project",
+          kind: "local",
+          location: dirA,
+          syncable: false,
+          watchDir: dirA,
+          service: serviceA,
+        },
+        {
+          id: "beta" as import("../../src/contracts/workspace-schemas.js").ProjectId,
+          name: "Beta Project",
+          kind: "local",
+          location: dirB,
+          syncable: false,
+          watchDir: dirB,
+          service: serviceB,
+        },
+      ],
+    });
+    const viewer = createViewerServer({ registry, title: "Context Atlas" });
+    servers.push(viewer);
+    const { url } = await viewer.listen(0);
+
+    // Hub at / and /projects
+    for (const hubPath of ["/", "/projects"]) {
+      const hub = await fetch(new URL(hubPath, url));
+      expect(hub.status).toBe(200);
+      const html = await hub.text();
+      expect(html).toContain('href="/projects/alpha"');
+      expect(html).toContain('href="/projects/beta"');
+    }
+
+    // Direct doc permalink
+    const docPage = await fetch(new URL("/projects/beta/docs/beta-doc", url));
+    expect(docPage.status).toBe(200);
+    const docHtml = await docPage.text();
+    expect(docHtml).toContain("Beta Doc");
+    expect(docHtml).not.toContain("Alpha Doc");
+
+    // Unknown doc returns 404 with alert and full project index
+    const missingDoc = await fetch(new URL("/projects/beta/docs/no-such-doc", url));
+    expect(missingDoc.status).toBe(404);
+    const missingDocHtml = await missingDoc.text();
+    expect(missingDocHtml).toContain("no-such-doc");
+    expect(missingDocHtml).toContain("Beta Doc");
+
+    // Unknown project returns 404 with hub links
+    const missingProj = await fetch(new URL("/projects/ghost-project", url));
+    expect(missingProj.status).toBe(404);
+    const missingProjHtml = await missingProj.text();
+    expect(missingProjHtml).toContain("ghost-project");
+    expect(missingProjHtml).toContain('href="/projects/alpha"');
+
+    // Legacy ?project=beta&doc=beta-doc redirects 302 to /projects/beta/docs/beta-doc
+    const legacy = await fetch(new URL("/?project=beta&doc=beta-doc&mode=physical&tab=er", url), { redirect: "manual" });
+    expect(legacy.status).toBe(302);
+    expect(legacy.headers.get("location")).toBe("/projects/beta/docs/beta-doc?mode=physical&tab=er");
+
+    // Project-scoped SSE isolates events strictly to the subscribed project
+    const controller = new AbortController();
+    aborts.push(controller);
+    const sseRes = await fetch(new URL("/api/projects/beta/events", url), { signal: controller.signal });
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const readFrame = async () => {
+      for (;;) {
+        const idx = buf.indexOf("\n\n");
+        if (idx !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          return frame;
+        }
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error("SSE ended");
+        buf += decoder.decode(chunk.value, { stream: true });
+      }
+    };
+    expect(await readFrame()).toContain('"projectId":"beta"');
+
+    // Mutate alpha (should NOT trigger beta SSE), then mutate beta (SHOULD trigger beta SSE)
+    await fetch(new URL("/api/projects/alpha/documents", url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "alpha-two", title: "Alpha Two" }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    await fetch(new URL("/api/projects/beta/documents", url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "beta-two", title: "Beta Two" }),
+    });
+    const changeFrame = await readFrame();
+    expect(changeFrame).toContain("event: change");
+    expect(changeFrame).toContain('"projectId":"beta"');
   });
 
   it("serves health, list and single-document JSON APIs", async () => {
@@ -430,5 +546,36 @@ describe("viewer server", () => {
     expect(tooLarge.status).toBe(413);
     expect(deleteMethod.status).toBe(405);
     expect(deleteMethod.headers.get("allow")).toBe("GET, HEAD, POST");
+  });
+
+  it("serves self-hosted /assets/mermaid.min.js with ETag caching, strict CSP without external CDN, and method restrictions", async () => {
+    const { url } = await start();
+
+    const pageRes = await fetch(new URL("/projects/default", url));
+    const csp = pageRes.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("script-src 'self' 'unsafe-inline'");
+    expect(csp).not.toMatch(/https?:\/\//);
+    expect(await pageRes.text()).toContain('src="/assets/mermaid.min.js"');
+
+    const assetRes = await fetch(new URL("/assets/mermaid.min.js", url));
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
+    expect(assetRes.headers.get("x-content-type-options")).toBe("nosniff");
+    const etag = assetRes.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const body = await assetRes.text();
+    expect(body.length).toBeGreaterThan(100_000);
+
+    const notModified = await fetch(new URL("/assets/mermaid.min.js", url), {
+      headers: { "if-none-match": etag ?? "" },
+    });
+    expect(notModified.status).toBe(304);
+
+    const headRes = await fetch(new URL("/assets/mermaid.min.js", url), { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+
+    const postAsset = await fetch(new URL("/assets/mermaid.min.js", url), { method: "POST" });
+    expect(postAsset.status).toBe(405);
   });
 });

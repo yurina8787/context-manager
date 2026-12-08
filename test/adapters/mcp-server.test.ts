@@ -222,13 +222,13 @@ describe("MCP server", () => {
     expect(atlas.json).toMatchObject({
       selectedId: "storage-spec",
       selectedEntity: "DocumentFile",
-      selectedViewerPath: "/?doc=storage-spec&entity=DocumentFile",
+      selectedViewerPath: "/projects/default/docs/storage-spec?entity=DocumentFile",
       connectedDocIds: ["doc-spec", "storage-spec"],
     });
     expect(atlas.json.entities).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ name: "ContextDocument", viewerPath: "/?doc=doc-spec&entity=ContextDocument" }),
-        expect.objectContaining({ name: "DocumentFile", viewerPath: "/?doc=storage-spec&entity=DocumentFile" }),
+        expect.objectContaining({ name: "ContextDocument", viewerPath: "/projects/default/docs/doc-spec?entity=ContextDocument" }),
+        expect.objectContaining({ name: "DocumentFile", viewerPath: "/projects/default/docs/storage-spec?entity=DocumentFile" }),
       ]),
     );
     expect(atlas.json.edges).toHaveLength(1);
@@ -238,8 +238,12 @@ describe("MCP server", () => {
     );
     expect(atlas.json.suggestedViewerPaths).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ docId: "doc-spec", entity: "ContextDocument", path: "/?doc=doc-spec&entity=ContextDocument" }),
-        expect.objectContaining({ docId: "orphan-doc", path: "/?doc=orphan-doc" }),
+        expect.objectContaining({
+          docId: "doc-spec",
+          entity: "ContextDocument",
+          path: "/projects/default/docs/doc-spec?entity=ContextDocument",
+        }),
+        expect.objectContaining({ docId: "orphan-doc", path: "/projects/default/docs/orphan-doc" }),
       ]),
     );
   });
@@ -265,12 +269,12 @@ describe("MCP server", () => {
     expect(atlas.isError).toBe(false);
     expect(startCalls).toBe(1);
     expect(atlas.json).toMatchObject({
-      selectedViewerPath: "/?doc=alpha-spec&entity=Alpha",
+      selectedViewerPath: "/projects/default/docs/alpha-spec?entity=Alpha",
       viewer: {
         port: 43210,
         url: "http://127.0.0.1:43210/",
-        path: "/?doc=alpha-spec&entity=Alpha",
-        fullUrl: "http://127.0.0.1:43210/?doc=alpha-spec&entity=Alpha",
+        path: "/projects/default/docs/alpha-spec?entity=Alpha",
+        fullUrl: "http://127.0.0.1:43210/projects/default/docs/alpha-spec?entity=Alpha",
       },
     });
   });
@@ -286,7 +290,7 @@ describe("MCP server", () => {
 
     expect(atlas.isError).toBe(false);
     expect(atlas.json).toMatchObject({
-      selectedViewerPath: "/",
+      selectedViewerPath: "/projects/default",
       viewerError: "port bind refused",
     });
   });

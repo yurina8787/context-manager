@@ -1,3 +1,4 @@
+import { PROJECTS_INDEX_PATH, projectBasePath, projectDocPath } from "../../app/atlas-routes.js";
 import type { AtlasDocumentItem, ContextAtlasSnapshot } from "../../app/context-service.js";
 import type { ProjectSummary } from "../../app/workspace-registry.js";
 import { escapeHtml, serializeJsonForScript } from "../../domain/html.js";
@@ -27,6 +28,25 @@ export interface ViewerPageInput {
   readonly initialTab?: AtlasDetailTab;
   readonly projects?: readonly ProjectSummary[];
   readonly activeProject?: ProjectSummary;
+}
+
+export interface ProjectHubCard {
+  readonly project: ProjectSummary;
+  readonly isDefault: boolean;
+  readonly url: string;
+  readonly documentCount?: number;
+  readonly entityCount?: number;
+  readonly diagnosticCount?: number;
+  readonly warningCount?: number;
+  readonly error?: string;
+}
+
+export interface ProjectsHubPageInput {
+  readonly title: string;
+  readonly cards: readonly ProjectHubCard[];
+  readonly error?: DomainError;
+  readonly serverOrigin?: string;
+  readonly authRequired?: boolean;
 }
 
 const INDEX_GROUPS: ReadonlyArray<{
@@ -71,13 +91,17 @@ export function renderViewerPage(input: ViewerPageInput): string {
 
   const projects = input.projects ?? [];
   const activeProject = input.activeProject ?? projects[0];
+  const activeProjectId = activeProject?.id ?? null;
+  const docPathPrefix = deriveDocPathPrefix(input.docsDir, activeProject);
+  const pageTitle = activeProject !== undefined && activeProject.name !== "" ? `${activeProject.name} — ${input.title}` : input.title;
   const payload = {
     title: input.title,
     docsDir: input.docsDir,
+    docPathPrefix,
     initialMode: mode,
     initialTab: tab,
     projects,
-    activeProjectId: activeProject?.id ?? null,
+    activeProjectId,
     snapshot: snapshot ?? emptySnapshot(input.title, warnings),
   };
 
@@ -91,8 +115,9 @@ export function renderViewerPage(input: ViewerPageInput): string {
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     '<meta name="color-scheme" content="dark light">',
-    `<title>${escapeHtml(input.title)}</title>`,
+    `<title>${escapeHtml(pageTitle)}</title>`,
     `<script>${THEME_BOOTSTRAP}</script>`,
+    '<script defer src="/assets/mermaid.min.js" data-atlas-mermaid-script></script>',
     `<style>${ATLAS_CSS}</style>`,
     "</head>",
     "<body>",
@@ -101,11 +126,12 @@ export function renderViewerPage(input: ViewerPageInput): string {
     `<div data-viewer-alert>${alerts}</div>`,
     '<div class="atlas-workspace">',
     '<div class="atlas-drawer-backdrop" data-atlas-close-drawer hidden></div>',
-    renderLeftPane(payload.snapshot, activeDoc),
-    renderCenterPane(payload.snapshot, mode, activeEntity),
-    renderRightPane(payload.snapshot, activeDoc, activeEntity, mode, tab),
+    renderLeftPane(payload.snapshot, activeDoc, activeProjectId),
+    renderCenterPane(payload.snapshot, activeDoc, mode, activeEntity, docPathPrefix),
+    renderRightPane(payload.snapshot, activeDoc, activeEntity, mode, tab, activeProjectId, docPathPrefix),
     "</div>",
     renderEditorModal(),
+    renderMermaidModal(),
     `<script type="application/json" data-atlas-state>${serializeJsonForScript(payload)}</script>`,
     "</div>",
     `<script>${ATLAS_SCRIPT}</script>`,
@@ -113,6 +139,233 @@ export function renderViewerPage(input: ViewerPageInput): string {
     "</html>",
     "",
   ].join("\n");
+}
+
+/**
+ * Renders the multi-project directory hub at `/` (multi-project) and `/projects`.
+ * Every project is a real `<a href="/projects/<id>">` link so new-tab, copy-link, and browser history work natively.
+ */
+export function renderProjectsHubPage(input: ProjectsHubPageInput): string {
+  const alertHtml = input.error !== undefined ? renderError(input.error) : "";
+  const cardsHtml =
+    input.cards.length === 0
+      ? '<div class="hub-empty"><p>登録されているプロジェクトがありません。</p></div>'
+      : input.cards
+          .map((card) => {
+            const { project } = card;
+            const kindLabel = project.kind === "git" ? "Git" : project.kind === "remote" ? "Remote" : "Local";
+            const kindClass = `hub-kind hub-kind-${escapeHtml(project.kind)}`;
+            const defaultBadge = card.isDefault ? '<span class="atlas-pill atlas-pill-er">既定</span>' : "";
+            const statsHtml =
+              card.error !== undefined
+                ? `<div class="hub-card-error" role="status">読み込みエラー: ${escapeHtml(card.error)}</div>`
+                : [
+                    '<div class="hub-card-stats">',
+                    `<span>文書 <strong>${card.documentCount ?? 0}</strong></span>`,
+                    `<span>ER <strong>${card.entityCount ?? 0}</strong></span>`,
+                    `<span class="${(card.diagnosticCount ?? 0) > 0 ? "hub-stat-warn" : "hub-stat-ok"}">${
+                      (card.diagnosticCount ?? 0) > 0 ? `診断 ${card.diagnosticCount}件` : "診断OK"
+                    }</span>`,
+                    (card.warningCount ?? 0) > 0
+                      ? `<span class="hub-stat-warn">警告 ${card.warningCount}件</span>`
+                      : "",
+                    "</div>",
+                  ]
+                    .filter((part) => part !== "")
+                    .join("");
+            return [
+              `<a class="hub-card" href="${escapeHtml(card.url)}" data-atlas-project-card="${escapeHtml(project.id)}">`,
+              '<div class="hub-card-head">',
+              `<strong class="hub-card-title">${escapeHtml(project.name)}</strong>`,
+              `<span class="${kindClass}">${kindLabel}</span>`,
+              defaultBadge,
+              "</div>",
+              `<div class="hub-card-path"><code>${escapeHtml(card.url)}</code></div>`,
+              `<div class="hub-card-location" title="${escapeHtml(project.location)}">${escapeHtml(project.location)}</div>`,
+              statsHtml,
+              '<div class="hub-card-foot"><span class="atlas-link-open">このプロジェクトを開く →</span></div>',
+              "</a>",
+            ]
+              .filter((part) => part !== "")
+              .join("\n");
+          })
+          .join("\n");
+
+  const hubOrigin = input.serverOrigin ?? "http://127.0.0.1:4173";
+  const authRequired = input.authRequired === true;
+  const defaultCard = input.cards.find((card) => card.isDefault) ?? input.cards[0];
+  const initialProjectId = defaultCard?.project.id ?? "my-app";
+  const initialProjectName = defaultCard?.project.name ?? "My App";
+  const remoteAddCmd = formatRemoteAddCommand(hubOrigin, initialProjectId, initialProjectName, authRequired);
+  const mcpConfigJson = formatMcpConfigSnippet(authRequired);
+  const hubPayload = {
+    origin: hubOrigin,
+    authRequired,
+    projects: input.cards.map((card) => ({
+      id: card.project.id,
+      name: card.project.name,
+      url: card.url,
+    })),
+  };
+  const projectSelectHtml =
+    input.cards.length > 0
+      ? [
+          '<label class="hub-mcp-select-wrap">',
+          "<span>接続対象プロジェクト</span>",
+          '<select class="atlas-select hub-mcp-select" data-hub-mcp-project>',
+          ...input.cards.map(
+            (card) =>
+              `<option value="${escapeHtml(card.project.id)}"${card.project.id === initialProjectId ? " selected" : ""}>${escapeHtml(card.project.name)} (${escapeHtml(card.project.id)})</option>`,
+          ),
+          "</select>",
+          "</label>",
+        ].join("")
+      : "";
+
+  return [
+    "<!doctype html>",
+    '<html lang="ja">',
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<meta name="color-scheme" content="dark light">',
+    `<title>プロジェクト一覧 — ${escapeHtml(input.title)}</title>`,
+    `<script>${THEME_BOOTSTRAP}</script>`,
+    `<style>${ATLAS_CSS}\n${HUB_CSS}</style>`,
+    "</head>",
+    "<body>",
+    '<div class="hub-app" data-atlas-hub>',
+    '<header class="atlas-topbar">',
+    '<div class="atlas-brand">',
+    '<span class="atlas-logo" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4M17.5 10v4M6.5 10v7.5h7.5"/></svg></span>',
+    `<strong class="atlas-brand-title">${escapeHtml(input.title)}</strong>`,
+    `<span class="atlas-pill">${input.cards.length} プロジェクト</span>`,
+    "</div>",
+    '<div class="atlas-topbar-actions">',
+    '<button type="button" class="atlas-btn" data-viewer-theme aria-label="テーマ切替">Light</button>',
+    "</div>",
+    "</header>",
+    `<div data-viewer-alert>${alertHtml}</div>`,
+    '<main class="hub-main">',
+    '<section class="hub-intro">',
+    "<h1>プロジェクト一覧</h1>",
+    '<p>各プロジェクトは独立した URL（<code>/projects/&lt;projectId&gt;</code>）と ER キャンバス・バックリンク・診断を持ちます。</p>',
+    "</section>",
+    `<section class="hub-grid" aria-label="登録済みプロジェクト">${cardsHtml}</section>`,
+    '<section class="hub-mcp-guide" data-hub-mcp-guide aria-label="MCPサーバー接続ガイド">',
+    '<div class="hub-mcp-head">',
+    "<div>",
+    "<h2>MCP サーバーのつなぎ方</h2>",
+    `<p>コーディングエージェント（T3 Code / Claude / Codex / Cursor）からこのサーバーの仕様・ER を参照・更新する手順です。${
+      authRequired ? "トークン認証が有効なため <code>CONTEXT_ATLAS_TOKEN</code> を設定してください。" : ""
+    }</p>`,
+    "</div>",
+    projectSelectHtml,
+    "</div>",
+    '<div class="hub-mcp-steps">',
+    '<div class="hub-mcp-step">',
+    '<div class="hub-mcp-step-head"><strong>1. 別端末・別環境からこのサーバーを接続先として登録</strong><button type="button" class="atlas-btn atlas-btn-sm" data-hub-copy="remote-cmd">コピー</button></div>',
+    `<pre><code data-hub-snippet="remote-cmd">${escapeHtml(remoteAddCmd)}</code></pre>`,
+    '<p class="hub-mcp-note">同一マシン上のローカルプロジェクトをそのまま使う場合はこの手順は不要です（<code>~/.config/context-manager/config.json</code> を自動読み込みします）。</p>',
+    "</div>",
+    '<div class="hub-mcp-step">',
+    '<div class="hub-mcp-step-head"><strong>2. エージェントへ MCP サーバー（stdio）を登録</strong><button type="button" class="atlas-btn atlas-btn-sm" data-hub-copy="mcp-config">コピー</button></div>',
+    `<pre><code data-hub-snippet="mcp-config">${escapeHtml(mcpConfigJson)}</code></pre>`,
+    '<p class="hub-mcp-note">T3 Code では <code>$install-context-atlas</code> または <code>t3_mcp_server_update</code> を使って登録してください。</p>',
+    "</div>",
+    "</div>",
+    '<div class="hub-mcp-tools">',
+    '<span class="hub-mcp-tools-label">主な MCP ツール:</span>',
+    "<code>context_list_projects</code>",
+    "<code>context_list_documents</code>",
+    "<code>context_get_document</code>",
+    "<code>context_get_atlas</code>",
+    "<code>context_upsert_document</code>",
+    "</div>",
+    "</section>",
+    '<details class="hub-cli-tip" aria-label="プロジェクト追加方法">',
+    "<summary>別のローカル／Git プロジェクトを追加する（CLI）</summary>",
+    '<div class="hub-cli-tip-body">',
+    '<p>別案件のドキュメントを同じ <code>docs/context</code> に混ぜず、CLI でプロジェクト単位に登録すると専用 URL が発行されます。</p>',
+    '<pre><code>context-manager projects add-local --id my-app --name "My App" --dir /path/to/my-app/docs/context</code></pre>',
+    "</div>",
+    "</details>",
+    "</main>",
+    `<script type="application/json" data-hub-state>${serializeJsonForScript(hubPayload)}</script>`,
+    "</div>",
+    `<script>${HUB_THEME_SCRIPT}</script>`,
+    "</body>",
+    "</html>",
+    "",
+  ].join("\n");
+}
+
+function shellQuoteArg(value: string): string {
+  return `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
+
+function formatRemoteAddCommand(origin: string, projectId: string, projectName: string, authRequired: boolean): string {
+  const lines = [
+    "context-manager projects add-remote \\",
+    `  --id ${projectId} --name ${shellQuoteArg(projectName)} \\`,
+    `  --url ${origin} \\`,
+    `  --remote-project ${projectId}${authRequired ? " \\" : ""}`,
+  ];
+  if (authRequired) {
+    lines.push("  --token-env CONTEXT_ATLAS_TOKEN");
+  }
+  return lines.join("\n");
+}
+
+function formatMcpConfigSnippet(authRequired: boolean): string {
+  const entry: Record<string, unknown> = {
+    command: "node",
+    args: ["<path-to-context-manager>/dist/adapters/cli/main.js", "mcp"],
+  };
+  if (authRequired) {
+    entry.env = { CONTEXT_ATLAS_TOKEN: "<アクセストークン>" };
+  }
+  return JSON.stringify({ mcpServers: { "context-manager": entry } }, null, 2);
+}
+
+function deriveDocPathPrefix(docsDir: string, activeProject: ProjectSummary | undefined): string {
+  const normalized = docsDir.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (normalized.endsWith("/docs/context") || normalized === "docs/context") {
+    return "docs/context";
+  }
+  if (activeProject !== undefined) {
+    if (activeProject.kind === "git") {
+      const match = /\(([^)]+)\)$/.exec(activeProject.location);
+      if (match !== null && match[1] !== undefined && match[1].trim() !== "") {
+        return match[1].trim().replaceAll("\\", "/").replace(/\/+$/, "");
+      }
+      return "docs/context";
+    }
+    if (activeProject.kind === "remote") {
+      return activeProject.remoteProjectId ?? activeProject.id;
+    }
+    const base = normalized.split("/").filter(Boolean).pop();
+    if (base !== undefined && base !== "") {
+      return base;
+    }
+    return activeProject.id;
+  }
+  return "docs/context";
+}
+
+function docHref(projectId: string | null, docId: string): string {
+  return projectId !== null ? projectDocPath(projectId, docId) : `?doc=${encodeURIComponent(docId)}`;
+}
+
+function rewriteWikiLinkHrefs(html: string, projectId: string | null): string {
+  if (projectId === null) {
+    return html;
+  }
+  return html.replace(
+    /<a href="\?doc=([^"]+)" class="cm-wikilink" data-cm-doc-link="([^"]+)">/g,
+    (_full, _hrefId: string, dataId: string) =>
+      `<a href="${escapeHtml(projectDocPath(projectId, dataId))}" class="cm-wikilink" data-cm-doc-link="${dataId}">`,
+  );
 }
 
 function emptySnapshot(title: string, warnings: readonly DocumentWarning[]): ContextAtlasSnapshot {
@@ -166,32 +419,57 @@ function renderTopBar(
   projects: readonly ProjectSummary[],
   activeProject: ProjectSummary | undefined,
 ): string {
-  const showProjectSelect = projects.length > 1 || activeProject?.syncable === true;
-  const projectOptions = projects
+  const showProjectSwitcher = projects.length > 0 && activeProject !== undefined;
+  const projectLinksHtml = projects
     .map((proj) => {
-      const selected = proj.id === activeProject?.id ? " selected" : "";
-      const prefix = proj.kind === "git" ? "[Git] " : proj.kind === "remote" ? "[Remote] " : "";
-      return `<option value="${escapeHtml(proj.id)}"${selected}>${escapeHtml(`${prefix}${proj.name}`)}</option>`;
+      const active = proj.id === activeProject?.id;
+      const kindTag = proj.kind === "git" ? "Git" : proj.kind === "remote" ? "Remote" : "Local";
+      return [
+        `<a class="atlas-project-link${active ? " is-active" : ""}" href="${escapeHtml(projectBasePath(proj.id))}" data-atlas-project-link="${escapeHtml(proj.id)}"${active ? ' aria-current="page"' : ""}>`,
+        `<span class="atlas-project-link-main"><strong>${escapeHtml(proj.name)}</strong><span class="atlas-project-link-id">${escapeHtml(projectBasePath(proj.id))}</span></span>`,
+        `<span class="atlas-pill">${kindTag}</span>`,
+        "</a>",
+      ].join("");
     })
-    .join("");
-  const projectSwitcher = showProjectSelect
-    ? `<select class="atlas-project-select" aria-label="プロジェクト切替" data-atlas-project-select>${projectOptions}</select>`
+    .join("\n");
+
+  const activeKindPrefix =
+    activeProject?.kind === "git" ? "[Git] " : activeProject?.kind === "remote" ? "[Remote] " : "";
+  const projectMenu = showProjectSwitcher
+    ? [
+        '<span class="atlas-crumb-sep" aria-hidden="true">/</span>',
+        '<details class="atlas-project-menu" data-atlas-project-menu>',
+        `<summary class="atlas-project-trigger" aria-label="プロジェクト切替"><span class="atlas-project-trigger-label">${escapeHtml(`${activeKindPrefix}${activeProject.name}`)}</span><span class="atlas-project-caret" aria-hidden="true">▾</span></summary>`,
+        '<nav class="atlas-project-popover" aria-label="プロジェクト一覧">',
+        '<div class="atlas-project-popover-head"><span>プロジェクト</span><a class="atlas-project-all-link" href="' +
+          PROJECTS_INDEX_PATH +
+          '" data-atlas-projects-hub-link>一覧 →</a></div>',
+        `<div class="atlas-project-list">${projectLinksHtml}</div>`,
+        "</nav>",
+        "</details>",
+      ].join("\n")
     : "";
-  const syncButton = showProjectSelect
-    ? `<button type="button" class="atlas-btn atlas-sync-btn" data-atlas-sync-project${activeProject?.syncable === true ? "" : " hidden"} title="リモートGitリポジトリから最新を取得">同期</button>`
-    : "";
+
+  const syncButton =
+    activeProject?.syncable === true
+      ? '<button type="button" class="atlas-btn atlas-sync-btn" data-atlas-sync-project title="リモートから最新を取得">同期</button>'
+      : "";
+
+  const brandLinkHref = projects.length > 1 ? "/" : PROJECTS_INDEX_PATH;
 
   return [
     '<header class="atlas-topbar">',
     '<div class="atlas-brand">',
     `<button type="button" class="atlas-btn atlas-drawer-toggle" data-atlas-toggle-drawer aria-expanded="false" aria-label="索引を開く">索引 (${docCount})</button>`,
+    `<a class="atlas-brand-link" href="${brandLinkHref}" data-atlas-brand-link title="プロジェクト一覧を開く">`,
     '<span class="atlas-logo" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4M17.5 10v4M6.5 10v7.5h7.5"/></svg></span>',
     `<strong class="atlas-brand-title">${escapeHtml(title)}</strong>`,
-    projectSwitcher,
+    "</a>",
+    projectMenu,
     `<span class="atlas-dir" data-atlas-location title="${escapeHtml(docsDir)}">${escapeHtml(docsDir)}</span>`,
     "</div>",
     '<div class="atlas-search-wrap">',
-    '<input class="atlas-search" type="search" placeholder="仕様、skill、決定、ER要素を検索" aria-label="仕様、skill、決定、ER要素を検索" autocomplete="off" data-cm-search>',
+    '<input class="atlas-search" type="search" placeholder="このプロジェクト内の仕様・タグ・ERを検索" aria-label="このプロジェクト内の仕様・タグ・ERを検索" autocomplete="off" data-cm-search>',
     "</div>",
     '<div class="atlas-topbar-actions">',
     syncButton,
@@ -206,7 +484,11 @@ function renderTopBar(
     .join("\n");
 }
 
-function renderLeftPane(snapshot: ContextAtlasSnapshot, activeDoc: AtlasDocumentItem | undefined): string {
+function renderLeftPane(
+  snapshot: ContextAtlasSnapshot,
+  activeDoc: AtlasDocumentItem | undefined,
+  activeProjectId: string | null,
+): string {
   const connectedSet = new Set<string>(snapshot.atlas.connectedDocIds);
   const categoryOptions = DOCUMENT_CATEGORIES.map(
     (category) => `<option value="${category}">${escapeHtml(CATEGORY_LABELS[category])}</option>`,
@@ -217,6 +499,7 @@ function renderLeftPane(snapshot: ContextAtlasSnapshot, activeDoc: AtlasDocument
     const listItems = items
       .map((item) => {
         const id = escapeHtml(item.document.id);
+        const href = escapeHtml(docHref(activeProjectId, item.document.id));
         const selected = activeDoc?.document.id === item.document.id;
         const isEr = connectedSet.has(item.document.id);
         const backlinks = item.backlinks.length;
@@ -228,10 +511,10 @@ function renderLeftPane(snapshot: ContextAtlasSnapshot, activeDoc: AtlasDocument
           .join("");
         return [
           `<li data-cm-item="${id}">`,
-          `<button type="button" class="atlas-index-item" aria-current="${selected}" data-cm-select="${id}">`,
+          `<a href="${href}" class="atlas-index-item" aria-current="${selected ? "page" : "false"}" data-cm-select="${id}">`,
           `<span class="atlas-index-item-title">${escapeHtml(item.document.title)}</span>`,
           `<span class="atlas-index-item-badges">${badges}</span>`,
-          "</button>",
+          "</a>",
           "</li>",
         ].join("");
       })
@@ -275,8 +558,10 @@ function renderLeftPane(snapshot: ContextAtlasSnapshot, activeDoc: AtlasDocument
 
 function renderCenterPane(
   snapshot: ContextAtlasSnapshot,
+  activeDoc: AtlasDocumentItem | undefined,
   mode: AtlasViewMode,
   activeEntity: PositionedEntity | undefined,
+  docPathPrefix: string,
 ): string {
   const { atlas } = snapshot;
   const byName = new Map(atlas.entities.map((entity) => [entity.name, entity]));
@@ -297,7 +582,7 @@ function renderCenterPane(
       ? [
           '<div class="atlas-canvas-empty" data-atlas-canvas-empty>',
           '<p class="atlas-canvas-empty-title">ERエンティティがまだ定義されていません</p>',
-          '<p class="atlas-canvas-empty-desc">任意の仕様ドキュメント内に <code>```er</code> JSONブロックを追加すると、リレーション図とホバー詳細が自動生成されます。</p>',
+          '<p class="atlas-canvas-empty-desc">任意の仕様ドキュメント内に <code>```er</code> JSONブロックを追加すると、リレーション図とホバー詳細が自動生成されます。ユースケースやシーケンス図は <code>```mermaid</code> ブロックで記述できます。</p>',
           '<button type="button" class="atlas-btn atlas-btn-primary" data-atlas-open-modal>+ 仕様を追加</button>',
           "</div>",
         ].join("\n")
@@ -308,25 +593,37 @@ function renderCenterPane(
           "</div>",
         ].join("\n");
 
-  const initialDock = renderHoverDockHtml(snapshot, activeEntity, mode, false, activeEntity !== undefined);
+  const activeMermaidCount = activeDoc !== undefined ? countMermaidBlocksInHtml(activeDoc.html) : 0;
+  const initialCanvasKind: "er" | "mermaid" = atlas.entities.length === 0 && activeMermaidCount > 0 ? "mermaid" : "er";
+  const initialDock = renderHoverDockHtml(snapshot, activeEntity, mode, false, activeEntity !== undefined, docPathPrefix);
 
   return [
-    '<main class="atlas-pane atlas-canvas-pane" aria-label="dynamic-er キャンバス">',
+    '<main class="atlas-pane atlas-canvas-pane" aria-label="dynamic-er / Mermaid キャンバス">',
     '<div class="atlas-pane-head">',
     '<div class="atlas-canvas-title">',
-    '<span class="atlas-mono-badge">dynamic-er</span>',
-    '<span class="atlas-hint">hover で関連線を強調・クリックで詳細を表示</span>',
+    '<div class="atlas-segmented" role="group" aria-label="キャンバス種別">',
+    `<button type="button" class="atlas-seg-btn${initialCanvasKind === "er" ? " is-active" : ""}" data-atlas-canvas-kind="er" aria-pressed="${initialCanvasKind === "er"}">ER図</button>`,
+    `<button type="button" class="atlas-seg-btn${initialCanvasKind === "mermaid" ? " is-active" : ""}" data-atlas-canvas-kind="mermaid" aria-pressed="${initialCanvasKind === "mermaid"}">図表 <span class="atlas-tab-count" data-atlas-mermaid-count>${activeMermaidCount}</span></button>`,
     "</div>",
-    '<div class="atlas-canvas-controls">',
+    '<span class="atlas-mono-badge" data-atlas-er-only' + (initialCanvasKind === "mermaid" ? " hidden" : "") + ">dynamic-er</span>",
+    '<span class="atlas-hint" data-atlas-er-only' + (initialCanvasKind === "mermaid" ? " hidden" : "") + ">hover で関連線を強調・クリックで詳細を表示</span>",
+    "</div>",
+    `<div class="atlas-canvas-controls" data-atlas-er-controls${initialCanvasKind === "mermaid" ? " hidden" : ""}>`,
     `<div class="atlas-segmented" role="group" aria-label="ER表示モード">${modeBtn("context", "コンテキスト")}${modeBtn("logical", "論理")}${modeBtn("physical", "物理")}</div>`,
     '<button type="button" class="atlas-btn atlas-btn-sm" data-atlas-toggle-fit aria-pressed="false">全体</button>',
     '<button type="button" class="atlas-btn atlas-btn-sm" data-atlas-reset-layout>初期化</button>',
     "</div>",
     "</div>",
-    `<div class="atlas-canvas-viewport" data-atlas-canvas>${canvasBody}</div>`,
-    `<section class="atlas-hover-dock" aria-live="polite" data-atlas-hover-dock${activeEntity !== undefined ? ` data-atlas-dock-entity="${escapeHtml(activeEntity.name)}"` : ""}>${initialDock}</section>`,
+    `<div class="atlas-canvas-viewport" data-atlas-canvas${initialCanvasKind === "mermaid" ? " hidden" : ""}>${canvasBody}</div>`,
+    `<div class="atlas-mermaid-canvas" data-atlas-mermaid-canvas${initialCanvasKind === "er" ? " hidden" : ""}><p class="atlas-empty-inline">選択中のドキュメントに Mermaid 図表がありません。</p></div>`,
+    `<section class="atlas-hover-dock" aria-live="polite" data-atlas-hover-dock${activeEntity !== undefined ? ` data-atlas-dock-entity="${escapeHtml(activeEntity.name)}"` : ""}${initialCanvasKind === "mermaid" ? " hidden" : ""}>${initialDock}</section>`,
     "</main>",
   ].join("\n");
+}
+
+function countMermaidBlocksInHtml(html: string): number {
+  const matches = html.match(/<figure class="cm-mermaid" data-cm-mermaid\b/g);
+  return matches === null ? 0 : matches.length;
 }
 
 function computeCanvasEdgePairOffsets(edges: readonly AtlasEdge[]): number[] {
@@ -423,6 +720,7 @@ function renderHoverDockHtml(
   mode: AtlasViewMode,
   isHovering: boolean,
   isPinned: boolean,
+  docPathPrefix: string,
 ): string {
   if (entity === undefined) {
     return '<div class="atlas-dock-empty">ERテーブルにホバーすると詳細（カラム定義・リレーション・参照文書）が表示されます。</div>';
@@ -485,7 +783,7 @@ function renderHoverDockHtml(
     `<span class="atlas-kind atlas-kind-${escapeHtml(entity.kind)}">${escapeHtml(entity.kind)}</span>`,
     `<span class="atlas-dock-state ${stateClass}">${stateLabel}</span>`,
     "</div>",
-    `<span class="atlas-dock-path">docs/context/${escapeHtml(entity.docId)}.md</span>`,
+    `<span class="atlas-dock-path">${escapeHtml(docPathPrefix)}/${escapeHtml(entity.docId)}.md</span>`,
     "</div>",
     entity.summary !== undefined ? `<p class="atlas-dock-summary">${escapeHtml(entity.summary)}</p>` : "",
     '<div class="atlas-dock-body">',
@@ -516,18 +814,20 @@ function renderRightPane(
   activeEntity: PositionedEntity | undefined,
   mode: AtlasViewMode,
   tab: AtlasDetailTab,
+  activeProjectId: string | null,
+  docPathPrefix: string,
 ): string {
   const docTitle = activeDoc?.document.title ?? "ドキュメント未選択";
-  const docPath = activeDoc !== undefined ? `docs/context/${activeDoc.document.id}.md` : "docs/context/";
+  const docPath = activeDoc !== undefined ? `${docPathPrefix}/${activeDoc.document.id}.md` : `${docPathPrefix}/`;
   const backlinkCount = activeDoc?.backlinks.length ?? 0;
   const diagCount = snapshot.atlas.diagnostics.length;
 
-  const erDetailHtml = renderHoverDockHtml(snapshot, activeEntity, mode, false, activeEntity !== undefined);
+  const erDetailHtml = renderHoverDockHtml(snapshot, activeEntity, mode, false, activeEntity !== undefined, docPathPrefix);
   const articlesHtml = snapshot.documents
-    .map((item) => renderDocumentArticle(item, item.document.id === activeDoc?.document.id))
+    .map((item) => renderDocumentArticle(item, item.document.id === activeDoc?.document.id, activeProjectId))
     .join("\n");
 
-  const backlinksHtml = renderBacklinksList(activeDoc?.backlinks ?? [], activeDoc?.document.id);
+  const backlinksHtml = renderBacklinksList(activeDoc?.backlinks ?? [], activeDoc?.document.id, docPathPrefix);
   const diagnosticsHtml = renderDiagnosticsList(snapshot.atlas.diagnostics);
 
   const primaryEntityForDoc =
@@ -538,8 +838,8 @@ function renderRightPane(
     activeDoc === undefined
       ? "ドキュメントなし"
       : primaryEntityForDoc !== undefined
-        ? `${primaryEntityForDoc.name} → docs/context/${activeDoc.document.id}.md`
-        : `docs/context/${activeDoc.document.id}.md`;
+        ? `${primaryEntityForDoc.name} → ${docPathPrefix}/${activeDoc.document.id}.md`
+        : `${docPathPrefix}/${activeDoc.document.id}.md`;
 
   const tabBtn = (value: AtlasDetailTab, label: string, count?: number): string =>
     `<button type="button" role="tab" class="atlas-tab${tab === value ? " is-active" : ""}" aria-selected="${tab === value}" data-atlas-tab="${value}">${label}${count !== undefined ? `<span class="atlas-tab-count" data-atlas-tab-count="${value}">${count}</span>` : ""}</button>`;
@@ -581,7 +881,7 @@ function renderRightPane(
   ].join("\n");
 }
 
-function renderDocumentArticle(item: AtlasDocumentItem, selected: boolean): string {
+function renderDocumentArticle(item: AtlasDocumentItem, selected: boolean, activeProjectId: string | null): string {
   const { document, html, toc } = item;
   const anchorPrefix = `${document.id}--`;
   const badges = [
@@ -590,6 +890,7 @@ function renderDocumentArticle(item: AtlasDocumentItem, selected: boolean): stri
     ...document.tags.map((tag) => `<span class="atlas-pill">#${escapeHtml(tag)}</span>`),
   ].join("");
   const tocHtml = renderToc(toc, anchorPrefix);
+  const renderedBodyHtml = rewriteWikiLinkHrefs(html, activeProjectId);
   return [
     `<article class="cm-doc" data-cm-doc="${escapeHtml(document.id)}"${selected ? "" : " hidden"}>`,
     '<header class="cm-doc-header">',
@@ -598,7 +899,7 @@ function renderDocumentArticle(item: AtlasDocumentItem, selected: boolean): stri
     `<p class="cm-doc-meta">${escapeHtml(document.id)} · Updated ${escapeHtml(document.updatedAt.slice(0, 10))}</p>`,
     "</header>",
     tocHtml,
-    `<div class="cm-body">\n${html}\n</div>`,
+    `<div class="cm-body">\n${renderedBodyHtml}\n</div>`,
     "</article>",
   ]
     .filter((part) => part !== "")
@@ -619,7 +920,7 @@ function renderToc(toc: readonly TocEntry[], anchorPrefix: string): string {
   return `<nav class="cm-toc" aria-label="目次"><p class="cm-toc-title">目次</p><ul role="list">${items}</ul></nav>`;
 }
 
-function renderBacklinksList(backlinks: readonly BacklinkEntry[], targetDocId?: string): string {
+function renderBacklinksList(backlinks: readonly BacklinkEntry[], targetDocId?: string, docPathPrefix = "docs/context"): string {
   if (backlinks.length === 0) {
     return '<p class="atlas-empty-inline">この文書を参照しているバックリンクはありません。</p>';
   }
@@ -631,8 +932,8 @@ function renderBacklinksList(backlinks: readonly BacklinkEntry[], targetDocId?: 
           : '<span class="atlas-pill atlas-pill-wiki">Wikiリンク</span>';
       const detailText =
         entry.reason === "wiki_link"
-          ? `リンク先: <code>docs/context/${escapeHtml(entry.sourceDocId)}.md</code>（本文の <code>${escapeHtml(entry.detail)}</code> 箇所へ移動）`
-          : `リンク先: <code>docs/context/${escapeHtml(entry.sourceDocId)}.md</code> · ${escapeHtml(entry.detail)}`;
+          ? `リンク先: <code>${escapeHtml(docPathPrefix)}/${escapeHtml(entry.sourceDocId)}.md</code>（本文の <code>${escapeHtml(entry.detail)}</code> 箇所へ移動）`
+          : `リンク先: <code>${escapeHtml(docPathPrefix)}/${escapeHtml(entry.sourceDocId)}.md</code> · ${escapeHtml(entry.detail)}`;
       const targetAttr = targetDocId !== undefined ? ` data-atlas-backlink-target="${escapeHtml(targetDocId)}"` : "";
       return [
         "<li>",
@@ -704,7 +1005,7 @@ function renderEditorModal(): string {
     '<label class="atlas-field"><span>概要</span><input name="summary" placeholder="1行サマリー"></label>',
     '<label class="atlas-field"><span>タグ (カンマ区切り)</span><input name="tags" placeholder="spec, domain, er"></label>',
     '<div class="atlas-field">',
-    '<div class="atlas-field-row"><span>本文 (Markdown / <code>```er</code> / <code>[[doc-id]]</code>)</span><button type="button" class="atlas-btn atlas-btn-sm" data-atlas-insert-er>ERテンプレート挿入</button></div>',
+    '<div class="atlas-field-row"><span>本文 (Markdown / <code>```er</code> / <code>```mermaid</code> / <code>[[doc-id]]</code>)</span><div class="atlas-field-actions"><button type="button" class="atlas-btn atlas-btn-sm" data-atlas-insert-er>ERテンプレート挿入</button><button type="button" class="atlas-btn atlas-btn-sm" data-atlas-insert-mermaid>Mermaidテンプレート挿入</button></div></div>',
     '<textarea name="body" rows="10" placeholder="&gt; [!DECIDED]&#10;&gt; 決定事項...&#10;&#10;## 概要&#10;&#10;関連: [[architecture]]"></textarea>',
     "</div>",
     '<div class="atlas-modal-error" hidden role="alert" data-atlas-modal-error></div>',
@@ -713,6 +1014,25 @@ function renderEditorModal(): string {
     '<button type="submit" class="atlas-btn atlas-btn-primary" data-atlas-submit>保存</button>',
     "</footer>",
     "</form>",
+    "</div>",
+    "</div>",
+  ].join("\n");
+}
+
+function renderMermaidModal(): string {
+  return [
+    '<div class="atlas-modal-backdrop" hidden data-atlas-mermaid-modal>',
+    '<div class="atlas-modal atlas-mermaid-modal" role="dialog" aria-modal="true" aria-labelledby="atlas-mermaid-modal-title">',
+    '<header class="atlas-modal-head">',
+    '<h2 id="atlas-mermaid-modal-title" data-atlas-mermaid-modal-title>Mermaid 図表</h2>',
+    '<div class="atlas-mermaid-modal-actions">',
+    '<button type="button" class="atlas-icon-btn" data-atlas-mermaid-zoom="out" aria-label="縮小">−</button>',
+    '<button type="button" class="atlas-icon-btn" data-atlas-mermaid-zoom="reset" aria-label="等倍">100%</button>',
+    '<button type="button" class="atlas-icon-btn" data-atlas-mermaid-zoom="in" aria-label="拡大">+</button>',
+    '<button type="button" class="atlas-icon-btn" data-atlas-close-mermaid-modal aria-label="閉じる">×</button>',
+    "</div>",
+    "</header>",
+    '<div class="atlas-mermaid-modal-body" data-atlas-mermaid-modal-body></div>',
     "</div>",
     "</div>",
   ].join("\n");
@@ -804,8 +1124,27 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .atlas-app { display: flex; flex-direction: column; height: 100vh; min-height: 560px; overflow: hidden; }
 .atlas-topbar { display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: var(--pane); border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .atlas-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.atlas-project-select { font: inherit; font-size: 12.5px; font-weight: 600; color: var(--fg); background: var(--card); border: 1px solid var(--border-strong); border-radius: 7px; padding: 4px 8px; max-width: 210px; min-width: 0; }
-.atlas-project-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.atlas-brand-link { display: inline-flex; align-items: center; gap: 8px; color: inherit; text-decoration: none; border-radius: 8px; padding: 2px 4px 2px 2px; min-width: 0; }
+.atlas-brand-link:hover .atlas-brand-title { color: var(--accent); }
+.atlas-crumb-sep { color: var(--muted); font-weight: 600; opacity: 0.7; flex-shrink: 0; }
+.atlas-project-menu { position: relative; min-width: 0; }
+.atlas-project-trigger { list-style: none; display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12.5px; font-weight: 600; color: var(--fg); background: var(--card); border: 1px solid var(--border-strong); border-radius: 7px; padding: 4px 9px; max-width: 220px; cursor: pointer; user-select: none; }
+.atlas-project-trigger::-webkit-details-marker { display: none; }
+.atlas-project-trigger:hover { background: var(--card-hover); border-color: var(--accent); }
+.atlas-project-menu[open] .atlas-project-trigger { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.atlas-project-trigger-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atlas-project-caret { font-size: 10px; color: var(--muted); flex-shrink: 0; }
+.atlas-project-popover { position: absolute; top: calc(100% + 6px); left: 0; min-width: 260px; max-width: min(360px, calc(100vw - 24px)); background: var(--pane); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36); z-index: 45; padding: 6px; }
+.atlas-project-popover-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px 6px; border-bottom: 1px solid var(--border); font-size: 11px; font-weight: 700; color: var(--muted); }
+.atlas-project-all-link { color: var(--accent); text-decoration: none; font-weight: 600; }
+.atlas-project-all-link:hover { text-decoration: underline; }
+.atlas-project-list { display: grid; gap: 2px; margin-top: 4px; max-height: 300px; overflow-y: auto; }
+.atlas-project-link { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 8px; border-radius: 7px; text-decoration: none; color: var(--fg); border: 1px solid transparent; }
+.atlas-project-link:hover { background: var(--card-hover); border-color: var(--border); }
+.atlas-project-link.is-active { background: var(--accent-soft); border-color: var(--accent); }
+.atlas-project-link-main { display: grid; gap: 1px; min-width: 0; }
+.atlas-project-link-main strong { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atlas-project-link-id { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .atlas-logo { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); flex-shrink: 0; }
 .atlas-brand-title { font-size: 14px; font-weight: 700; white-space: nowrap; }
 .atlas-dir { font-family: var(--font-mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
@@ -851,9 +1190,9 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .atlas-group-count { font-family: var(--font-mono); font-size: 11px; opacity: 0.8; }
 .atlas-group ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
 .atlas-group li { min-width: 0; }
-.atlas-index-item { width: 100%; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; font: inherit; font-size: 13px; color: var(--fg); background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 6px 8px; cursor: pointer; }
+.atlas-index-item { width: 100%; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; text-decoration: none; font: inherit; font-size: 13px; color: var(--fg); background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 6px 8px; cursor: pointer; }
 .atlas-index-item:hover { background: var(--card); }
-.atlas-index-item[aria-current="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--fg); font-weight: 600; }
+.atlas-index-item[aria-current="page"], .atlas-index-item[aria-current="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--fg); font-weight: 600; }
 .atlas-index-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .atlas-index-item-badges { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .atlas-pill { display: inline-flex; align-items: center; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 600; background: var(--card); color: var(--muted); border: 1px solid var(--border); white-space: nowrap; }
@@ -997,6 +1336,31 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .cm-body table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .cm-body th, .cm-body td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
 .cm-body th { background: var(--card); font-weight: 600; }
+.cm-mermaid { margin: 0 0 1em; border: 1px solid var(--border); border-radius: 10px; background: var(--card); overflow: hidden; }
+.cm-mermaid-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: var(--pane); border-bottom: 1px solid var(--border); }
+.cm-mermaid-badge { font-family: var(--font-mono); font-size: 11px; font-weight: 700; color: var(--accent); }
+.cm-mermaid-actions { display: inline-flex; align-items: center; gap: 4px; }
+.cm-mermaid-btn { font: inherit; font-size: 11px; color: var(--muted); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 2px 7px; cursor: pointer; }
+.cm-mermaid-btn:hover { color: var(--fg); background: var(--card-hover); border-color: var(--border-strong); }
+.cm-mermaid-btn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.cm-mermaid-render { padding: 12px; overflow-x: auto; display: flex; justify-content: center; background: var(--canvas-bg); }
+.cm-mermaid-render svg { max-width: 100%; height: auto; display: block; }
+.cm-mermaid-error { padding: 8px 10px; background: var(--rose-soft); border-bottom: 1px solid var(--rose); color: var(--rose); font-size: 12px; font-family: var(--font-mono); white-space: pre-wrap; }
+.cm-mermaid-source { margin: 0 !important; border: 0 !important; border-radius: 0 !important; }
+.atlas-mermaid-canvas { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+.atlas-mermaid-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-bottom: 4px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.atlas-mermaid-pick-btn { font: inherit; font-size: 12px; color: var(--muted); background: var(--pane); border: 1px solid var(--border); border-radius: 999px; padding: 4px 11px; cursor: pointer; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atlas-mermaid-pick-btn:hover { color: var(--fg); border-color: var(--border-strong); background: var(--card-hover); }
+.atlas-mermaid-pick-btn.is-active { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.atlas-mermaid-canvas .cm-mermaid { flex: 1 1 auto; display: flex; flex-direction: column; margin: 0; }
+.atlas-mermaid-canvas .cm-mermaid-render { flex: 1 1 auto; min-height: 240px; padding: 20px; align-items: center; }
+.atlas-mermaid-canvas .cm-mermaid-render svg { max-width: 100%; height: auto; }
+.atlas-field-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.atlas-mermaid-modal { width: min(1120px, 94vw); max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; }
+.atlas-mermaid-modal-actions { display: inline-flex; align-items: center; gap: 4px; }
+.atlas-mermaid-modal-body { flex: 1 1 auto; min-height: 300px; overflow: auto; padding: 20px; background: var(--canvas-bg); display: flex; align-items: flex-start; justify-content: center; }
+.atlas-mermaid-modal-stage { transform-origin: top center; transition: transform 100ms ease; }
+.atlas-mermaid-modal-stage svg { max-width: none; height: auto; display: block; }
 .atlas-raw { margin: 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
 .atlas-panel-hint { margin: 0 0 8px; font-size: 12px; color: var(--muted); }
 .atlas-card-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
@@ -1035,7 +1399,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
   .atlas-app { height: 100vh; min-height: 480px; overflow: hidden; }
   .atlas-topbar { flex-wrap: wrap; gap: 6px 8px; padding: 8px 10px; }
   .atlas-brand { gap: 6px; margin-right: auto; }
-  .atlas-project-select { max-width: 145px; font-size: 12px; padding: 3px 6px; }
+  .atlas-project-trigger { max-width: 150px; font-size: 12px; padding: 3px 7px; }
   .atlas-dir, .atlas-refresh-btn { display: none; }
   .atlas-drawer-toggle { display: inline-flex; align-items: center; padding: 4px 8px; font-size: 12px; }
   .atlas-search-wrap { order: 3; flex: 1 0 100%; max-width: none; margin: 0; }
@@ -1058,6 +1422,123 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
   .atlas-detail-foot { padding: 6px 10px; }
   .atlas-form-grid { grid-template-columns: minmax(0, 1fr); }
 }
+`.trim();
+
+const HUB_CSS = `
+.hub-app { min-height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--fg); }
+.hub-main { width: min(1040px, 100%); margin: 0 auto; padding: 24px 18px 40px; display: grid; gap: 22px; }
+.hub-intro h1 { margin: 0 0 6px; font-size: 22px; font-weight: 800; }
+.hub-intro p { margin: 0; color: var(--muted); font-size: 13.5px; }
+.hub-intro code, .hub-cli-tip code { font-family: var(--font-mono); font-size: 12px; background: var(--card); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
+.hub-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
+.hub-card { display: flex; flex-direction: column; gap: 8px; padding: 16px; background: var(--pane); border: 1px solid var(--border); border-radius: 12px; text-decoration: none; color: inherit; transition: border-color 120ms ease, background 120ms ease, transform 120ms ease; }
+.hub-card:hover { border-color: var(--accent); background: var(--card-hover); transform: translateY(-1px); }
+.hub-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hub-card-title { font-size: 15.5px; font-weight: 700; margin-right: auto; }
+.hub-kind { font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--muted); }
+.hub-kind-git { background: var(--violet-soft); color: var(--violet); border-color: transparent; }
+.hub-kind-remote { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.hub-card-path code { font-family: var(--font-mono); font-size: 12px; color: var(--accent); }
+.hub-card-location { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hub-card-stats { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); padding-top: 4px; }
+.hub-card-stats strong { color: var(--fg); }
+.hub-stat-ok { color: var(--green); font-weight: 600; }
+.hub-stat-warn { color: var(--amber); font-weight: 600; }
+.hub-card-error { font-size: 12px; color: var(--rose); background: var(--rose-soft); border-radius: 6px; padding: 6px 8px; }
+.hub-card-foot { margin-top: auto; padding-top: 6px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; }
+.hub-empty { padding: 24px; border: 1px dashed var(--border-strong); border-radius: 12px; text-align: center; color: var(--muted); }
+.hub-mcp-guide { padding: 18px; background: var(--pane); border: 1px solid var(--border); border-radius: 12px; display: grid; gap: 14px; }
+.hub-mcp-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.hub-mcp-head h2 { margin: 0 0 4px; font-size: 16px; font-weight: 700; }
+.hub-mcp-head p { margin: 0; font-size: 12.5px; color: var(--muted); max-width: 660px; }
+.hub-mcp-head code, .hub-mcp-note code, .hub-mcp-tools code { font-family: var(--font-mono); font-size: 11.5px; background: var(--card); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
+.hub-mcp-select-wrap { display: grid; gap: 4px; font-size: 11.5px; color: var(--muted); min-width: 220px; }
+.hub-mcp-select { width: auto; min-width: 220px; }
+.hub-mcp-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 820px) { .hub-mcp-steps { grid-template-columns: minmax(0, 1fr); } }
+.hub-mcp-step { display: flex; flex-direction: column; gap: 8px; padding: 12px; background: var(--card); border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
+.hub-mcp-step-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+.hub-mcp-step pre { margin: 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-x: auto; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; }
+.hub-mcp-step pre code { background: transparent; border: 0; padding: 0; }
+.hub-mcp-note { margin: 0; font-size: 11.5px; color: var(--muted); }
+.hub-mcp-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; }
+.hub-mcp-tools-label { color: var(--muted); font-weight: 600; }
+.hub-cli-tip { padding: 12px 16px; background: var(--pane); border: 1px solid var(--border); border-radius: 12px; }
+.hub-cli-tip summary { cursor: pointer; font-size: 13.5px; font-weight: 700; color: var(--fg); }
+.hub-cli-tip-body { margin-top: 10px; }
+.hub-cli-tip p { margin: 0 0 10px; font-size: 12.5px; color: var(--muted); }
+.hub-cli-tip pre { margin: 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-x: auto; }
+.hub-cli-tip pre code { background: transparent; border: 0; padding: 0; font-size: 12px; }
+`.trim();
+
+const HUB_THEME_SCRIPT = `
+(() => {
+  const html = document.documentElement;
+  const themeBtn = document.querySelector("[data-viewer-theme]");
+  const syncThemeBtn = () => {
+    if (!themeBtn) return;
+    const dark = html.dataset.theme !== "light";
+    themeBtn.textContent = dark ? "Light" : "Dark";
+    themeBtn.setAttribute("aria-pressed", String(dark));
+  };
+  syncThemeBtn();
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      html.dataset.theme = html.dataset.theme === "light" ? "dark" : "light";
+      try { localStorage.setItem("cm-theme", html.dataset.theme); } catch {}
+      syncThemeBtn();
+      renderVisibleMermaid(true);
+    });
+  }
+
+  let hubData = { origin: "", authRequired: false, projects: [] };
+  const stateEl = document.querySelector("script[data-hub-state]");
+  try { if (stateEl && stateEl.textContent) hubData = JSON.parse(stateEl.textContent); } catch {}
+  const activeOrigin = (typeof location !== "undefined" && location.origin && location.origin !== "null") ? location.origin : (hubData.origin || "http://127.0.0.1:4173");
+  const shellQuote = (v) => "'" + String(v).replace(/'/g, "'\\"'\\"'") + "'";
+  const buildRemoteCmd = (proj) => {
+    const id = proj ? proj.id : "my-app";
+    const name = proj ? proj.name : "My App";
+    const lines = [
+      "context-manager projects add-remote \\\\",
+      "  --id " + id + " --name " + shellQuote(name) + " \\\\",
+      "  --url " + activeOrigin + " \\\\",
+      "  --remote-project " + id + (hubData.authRequired ? " \\\\" : ""),
+    ];
+    if (hubData.authRequired) lines.push("  --token-env CONTEXT_ATLAS_TOKEN");
+    return lines.join("\\n");
+  };
+
+  const projSelect = document.querySelector("[data-hub-mcp-project]");
+  const remoteCmdEl = document.querySelector('[data-hub-snippet="remote-cmd"]');
+  const syncRemoteCmd = () => {
+    if (!remoteCmdEl) return;
+    const selectedId = projSelect ? projSelect.value : (hubData.projects[0] && hubData.projects[0].id);
+    const proj = (hubData.projects || []).find((p) => p.id === selectedId) || hubData.projects[0] || null;
+    remoteCmdEl.textContent = buildRemoteCmd(proj);
+  };
+  if (projSelect) {
+    projSelect.addEventListener("change", syncRemoteCmd);
+  }
+  syncRemoteCmd();
+
+  document.addEventListener("click", (event) => {
+    const btn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-hub-copy]") : null;
+    if (!btn) return;
+    const key = btn.getAttribute("data-hub-copy");
+    const codeEl = document.querySelector('[data-hub-snippet="' + key + '"]');
+    if (!codeEl) return;
+    const text = codeEl.textContent || "";
+    const finish = () => {
+      const orig = btn.textContent;
+      btn.textContent = "コピー済み";
+      if (typeof setTimeout === "function") setTimeout(() => { btn.textContent = orig || "コピー"; }, 1400);
+    };
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(finish).catch(() => {});
+    }
+  });
+})();
 `.trim();
 
 const ATLAS_SCRIPT = `
@@ -1108,61 +1589,93 @@ const ATLAS_SCRIPT = `
     invalid_filename: "不正ファイル名", invalid_document: "不正ドキュメント",
   };
 
-  const readParams = () => {
-    try { return new URL(location.href).searchParams; } catch { return new URLSearchParams(); }
+  const parseRouteLocation = () => {
+    try {
+      const url = new URL(location.href);
+      const docMatch = /^\\/projects\\/([^/]+)\\/docs\\/([^/]+)\\/?$/.exec(url.pathname);
+      if (docMatch) {
+        return {
+          projectId: decodeURIComponent(docMatch[1]),
+          docId: decodeURIComponent(docMatch[2]),
+          params: url.searchParams,
+        };
+      }
+      const projMatch = /^\\/projects\\/([^/]+)\\/?$/.exec(url.pathname);
+      if (projMatch) {
+        return {
+          projectId: decodeURIComponent(projMatch[1]),
+          docId: null,
+          params: url.searchParams,
+        };
+      }
+      return { projectId: null, docId: null, params: url.searchParams };
+    } catch {
+      return { projectId: null, docId: null, params: new URLSearchParams() };
+    }
   };
-  const params = readParams();
+  const route = parseRouteLocation();
+  const params = route.params;
   const validMode = (m) => (m === "context" || m === "logical" || m === "physical" ? m : null);
   const validTab = (t) => (t === "er" || t === "spec" || t === "backlinks" || t === "diagnostics" ? t : null);
 
   const projects = Array.isArray(initialPayload.projects) ? initialPayload.projects : [];
-  const getProject = (id) => projects.find((p) => p.id === id) || null;
+  const docPathPrefix = initialPayload.docPathPrefix || "docs/context";
 
   let snapshot = initialPayload.snapshot;
+  const initialProjectId = initialPayload.activeProjectId || route.projectId || (projects[0] ? projects[0].id : null);
+  const initialDocId = route.docId || params.get("doc") || snapshot.selectedId || (snapshot.documents[0] ? snapshot.documents[0].document.id : null);
   const state = {
-    projectId: params.get("project") || initialPayload.activeProjectId || (projects[0] ? projects[0].id : null),
+    projectId: initialProjectId,
     q: "",
     scope: "all",
     category: "",
     mode: validMode(params.get("mode")) || initialPayload.initialMode || "context",
     tab: validTab(params.get("tab")) || initialPayload.initialTab || "spec",
-    selectedDocId: params.get("doc") || snapshot.selectedId || (snapshot.documents[0] ? snapshot.documents[0].document.id : null),
+    selectedDocId: initialDocId,
     selectedEntity: params.get("entity") || snapshot.selectedEntity || null,
     hoveredEntity: null,
-    pinned: Boolean(params.get("doc") || params.get("entity")),
+    pinned: Boolean(route.docId || params.get("doc") || params.get("entity")),
+    entityExplicit: Boolean(params.get("entity")),
     rawMode: false,
     positions: new Map(),
     modalEditId: null,
     drawerOpen: false,
     fitZoom: typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth <= 1040 : false,
     zoomScale: 1,
+    canvasKind: (snapshot.atlas.entities || []).length === 0 ? "auto" : "er",
+    selectedMermaidIdx: 0,
+    mermaidZoom: 1,
   };
 
-  const usesProjectParam = () => projects.length > 1 || (state.projectId !== null && state.projectId !== "default");
-  const apiUrl = (basePath) => {
-    if (!usesProjectParam() || !state.projectId) return basePath;
-    const sep = basePath.includes("?") ? "&" : "?";
-    return basePath + sep + "project=" + encodeURIComponent(state.projectId);
+  const projectDocHref = (docId) =>
+    state.projectId
+      ? "/projects/" + encodeURIComponent(state.projectId) + "/docs/" + encodeURIComponent(docId)
+      : "?doc=" + encodeURIComponent(docId);
+  const apiUrl = (suffix) =>
+    state.projectId
+      ? "/api/projects/" + encodeURIComponent(state.projectId) + suffix
+      : "/api" + suffix;
+  const rewriteWikiLinks = (htmlText) => {
+    if (!state.projectId) return htmlText;
+    return String(htmlText || "").replace(
+      /<a href="\\?doc=([^"]+)" class="cm-wikilink" data-cm-doc-link="([^"]+)">/g,
+      (_full, _h, dataId) =>
+        '<a href="' + esc(projectDocHref(dataId)) + '" class="cm-wikilink" data-cm-doc-link="' + dataId + '">',
+    );
   };
-  const syncProjectControls = () => {
-    const proj = getProject(state.projectId);
-    const selectEl = document.querySelector("[data-atlas-project-select]");
-    if (selectEl && state.projectId) selectEl.value = state.projectId;
-    const syncBtn = document.querySelector("[data-atlas-sync-project]");
-    if (syncBtn) syncBtn.hidden = !(proj && proj.syncable);
-    const locEl = document.querySelector("[data-atlas-location]");
-    if (locEl && proj) {
-      locEl.textContent = proj.location;
-      locEl.setAttribute("title", proj.location);
-    }
-  };
+  const isPlainLeftClick = (event) =>
+    !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) &&
+    (event.button === undefined || event.button === 0);
 
   const getDocItem = (id) => snapshot.documents.find((item) => item.document.id === id) || null;
   const getEntity = (name) => snapshot.atlas.entities.find((entity) => entity.name === name) || null;
   const getEntityForDoc = (docId) => snapshot.atlas.entities.find((entity) => entity.docId === docId) || null;
 
   const ensureValidSelection = () => {
-    if (state.selectedEntity && !getEntity(state.selectedEntity)) state.selectedEntity = null;
+    if (state.selectedEntity && !getEntity(state.selectedEntity)) {
+      state.selectedEntity = null;
+      state.entityExplicit = false;
+    }
     if (state.selectedDocId && !getDocItem(state.selectedDocId)) {
       state.selectedDocId = snapshot.documents[0] ? snapshot.documents[0].document.id : null;
     }
@@ -1172,18 +1685,31 @@ const ATLAS_SCRIPT = `
   };
   ensureValidSelection();
 
-  const syncUrl = () => {
+  const syncUrl = (push) => {
     try {
       const url = new URL(location.href);
-      if (usesProjectParam() && state.projectId) url.searchParams.set("project", state.projectId);
-      else url.searchParams.delete("project");
-      if (state.selectedDocId) url.searchParams.set("doc", state.selectedDocId);
-      else url.searchParams.delete("doc");
-      if (state.selectedEntity) url.searchParams.set("entity", state.selectedEntity);
+      url.searchParams.delete("project");
+      if (state.projectId) {
+        url.pathname = state.selectedDocId
+          ? projectDocHref(state.selectedDocId)
+          : "/projects/" + encodeURIComponent(state.projectId);
+        url.searchParams.delete("doc");
+      } else {
+        if (state.selectedDocId) url.searchParams.set("doc", state.selectedDocId);
+        else url.searchParams.delete("doc");
+      }
+      if (state.entityExplicit && state.selectedEntity) url.searchParams.set("entity", state.selectedEntity);
       else url.searchParams.delete("entity");
-      url.searchParams.set("mode", state.mode);
-      url.searchParams.set("tab", state.tab);
-      history.replaceState(history.state, "", url.href);
+      if (state.mode !== "context") url.searchParams.set("mode", state.mode);
+      else url.searchParams.delete("mode");
+      if (state.tab !== "spec") url.searchParams.set("tab", state.tab);
+      else url.searchParams.delete("tab");
+      if (url.href === location.href) return;
+      if (push && typeof history.pushState === "function") {
+        history.pushState(history.state, "", url.href);
+      } else if (typeof history.replaceState === "function") {
+        history.replaceState(history.state, "", url.href);
+      }
     } catch {}
   };
 
@@ -1254,7 +1780,7 @@ const ATLAS_SCRIPT = `
       (entity.logicalName ? '<span class="atlas-dock-logical">' + esc(entity.logicalName) + "</span>" : "") +
       '<span class="atlas-kind atlas-kind-' + esc(entity.kind) + '">' + esc(entity.kind) + "</span>" +
       '<span class="atlas-dock-state ' + stateClass + '">' + stateLabel + "</span>" +
-      '</div><span class="atlas-dock-path">docs/context/' + esc(entity.docId) + ".md</span></div>" +
+      '</div><span class="atlas-dock-path">' + esc(docPathPrefix) + "/" + esc(entity.docId) + ".md</span></div>" +
       (entity.summary ? '<p class="atlas-dock-summary">' + esc(entity.summary) + "</p>" : "") +
       '<div class="atlas-dock-body">' +
       (tbody ? '<div class="atlas-dock-table-wrap"><table class="atlas-dock-table"><thead>' + thead + "</thead><tbody>" + tbody + "</tbody></table></div>" : '<p class="atlas-empty-inline">フィールド定義はありません。</p>') +
@@ -1363,10 +1889,11 @@ const ATLAS_SCRIPT = `
       const items = snapshot.documents.filter((item) => group.categories.includes(item.document.category));
       const lis = items.map((item) => {
         const id = esc(item.document.id);
+        const href = esc(projectDocHref(item.document.id));
         const badges = (connectedSet.has(item.document.id) ? '<span class="atlas-pill atlas-pill-er">ER</span>' : "") +
           (item.backlinks.length > 0 ? '<span class="atlas-pill atlas-pill-ref">↩ ' + item.backlinks.length + "</span>" : "");
-        return '<li data-cm-item="' + id + '"><button type="button" class="atlas-index-item" aria-current="false" data-cm-select="' + id + '">' +
-          '<span class="atlas-index-item-title">' + esc(item.document.title) + '</span><span class="atlas-index-item-badges">' + badges + "</span></button></li>";
+        return '<li data-cm-item="' + id + '"><a href="' + href + '" class="atlas-index-item" aria-current="false" data-cm-select="' + id + '">' +
+          '<span class="atlas-index-item-title">' + esc(item.document.title) + '</span><span class="atlas-index-item-badges">' + badges + "</span></a></li>";
       }).join("");
       return '<section class="atlas-group" data-atlas-group="' + group.id + '"' + (items.length === 0 ? " hidden" : "") + '>' +
         '<header class="atlas-group-head"><span>' + esc(group.label) + '</span><span class="atlas-group-count" data-atlas-group-count="' + group.id + '">' + items.length + "</span></header>" +
@@ -1398,7 +1925,7 @@ const ATLAS_SCRIPT = `
       return '<article class="cm-doc" data-cm-doc="' + esc(doc.id) + '" hidden><header class="cm-doc-header">' +
         (doc.summary ? '<p class="cm-doc-summary">' + esc(doc.summary) + "</p>" : "") +
         '<div class="cm-badges">' + badges + '</div><p class="cm-doc-meta">' + esc(doc.id) + " · Updated " + esc(doc.updatedAt.slice(0, 10)) + "</p></header>" +
-        tocHtml + '<div class="cm-body">' + item.html + "</div></article>";
+        tocHtml + '<div class="cm-body">' + rewriteWikiLinks(item.html) + "</div></article>";
     }).join("");
   };
 
@@ -1512,7 +2039,7 @@ const ATLAS_SCRIPT = `
     const titleEl = document.querySelector("[data-atlas-detail-title]");
     if (titleEl) titleEl.textContent = item ? item.document.title : "ドキュメント未選択";
     const pathEl = document.querySelector("[data-atlas-detail-path]");
-    if (pathEl) pathEl.textContent = item ? "docs/context/" + item.document.id + ".md" : "docs/context/";
+    if (pathEl) pathEl.textContent = item ? docPathPrefix + "/" + item.document.id + ".md" : docPathPrefix + "/";
     const pinBadge = document.querySelector("[data-atlas-pin-badge]");
     if (pinBadge) {
       if (state.pinned && item) {
@@ -1568,8 +2095,8 @@ const ATLAS_SCRIPT = `
             ? '<span class="atlas-pill atlas-pill-er">ER参照</span>'
             : '<span class="atlas-pill atlas-pill-wiki">Wikiリンク</span>';
           const detailText = entry.reason === "wiki_link"
-            ? 'リンク先: <code>docs/context/' + esc(entry.sourceDocId) + '.md</code>（本文の <code>' + esc(entry.detail) + '</code> 箇所へ移動）'
-            : 'リンク先: <code>docs/context/' + esc(entry.sourceDocId) + '.md</code> · ' + esc(entry.detail);
+            ? 'リンク先: <code>' + esc(docPathPrefix) + '/' + esc(entry.sourceDocId) + '.md</code>（本文の <code>' + esc(entry.detail) + '</code> 箇所へ移動）'
+            : 'リンク先: <code>' + esc(docPathPrefix) + '/' + esc(entry.sourceDocId) + '.md</code> · ' + esc(entry.detail);
           return '<li><button type="button" class="atlas-link-card" data-atlas-backlink-doc="' + esc(entry.sourceDocId) +
             '" data-atlas-backlink-reason="' + esc(entry.reason) + '" data-atlas-backlink-target="' + esc(currentDocId) + '">' +
             '<div class="atlas-link-card-head"><strong>' + esc(entry.sourceTitle) + "</strong>" + badge + '<span class="atlas-link-open">開く →</span></div>' +
@@ -1604,8 +2131,8 @@ const ATLAS_SCRIPT = `
       footerMap.textContent = !item
         ? "ドキュメントなし"
         : linkedEntity
-          ? linkedEntity.name + " → docs/context/" + item.document.id + ".md"
-          : "docs/context/" + item.document.id + ".md";
+          ? linkedEntity.name + " → " + docPathPrefix + "/" + item.document.id + ".md"
+          : docPathPrefix + "/" + item.document.id + ".md";
     }
     const focusBtn = document.querySelector("[data-atlas-focus-entity]");
     if (focusBtn) focusBtn.disabled = !linkedEntity;
@@ -1636,7 +2163,7 @@ const ATLAS_SCRIPT = `
     });
     const activeDocId = activePreviewDocId();
     document.querySelectorAll("[data-cm-select]").forEach((btn) => {
-      btn.setAttribute("aria-current", String(btn.getAttribute("data-cm-select") === activeDocId));
+      btn.setAttribute("aria-current", btn.getAttribute("data-cm-select") === activeDocId ? "page" : "false");
     });
     INDEX_GROUPS.forEach((group) => {
       const section = document.querySelector('[data-atlas-group="' + group.id + '"]');
@@ -1678,35 +2205,248 @@ const ATLAS_SCRIPT = `
     });
   };
 
+  const getMermaidLabel = (node, idx) => {
+    const kind = node.getAttribute("data-cm-mermaid-kind") || "Diagram";
+    let cursor = node.previousElementSibling;
+    while (cursor) {
+      const tag = (cursor.tagName || "").toUpperCase();
+      if (tag === "H1" || tag === "H2" || tag === "H3" || tag === "H4") {
+        const txt = (cursor.textContent || "").trim();
+        if (txt) return txt;
+      }
+      if (cursor.matches && cursor.matches("[data-cm-mermaid]")) break;
+      cursor = cursor.previousElementSibling;
+    }
+    return "Mermaid · " + kind + " #" + (idx + 1);
+  };
+
+  const applyCanvasKindUi = () => {
+    const activeArticle = Array.from(document.querySelectorAll("[data-cm-doc]")).find(
+      (el) => el.getAttribute("data-cm-doc") === activePreviewDocId(),
+    );
+    const activeMermaidNodes = activeArticle ? Array.from(activeArticle.querySelectorAll("[data-cm-mermaid]")) : [];
+    const mermaidCount = activeMermaidNodes.length;
+    const countEl = document.querySelector("[data-atlas-mermaid-count]");
+    if (countEl) countEl.textContent = String(mermaidCount);
+    if (mermaidCount === 0) state.selectedMermaidIdx = 0;
+    else if (state.selectedMermaidIdx < 0 || state.selectedMermaidIdx >= mermaidCount) state.selectedMermaidIdx = 0;
+
+    let effectiveKind = state.canvasKind;
+    if (effectiveKind === "auto") {
+      effectiveKind = (snapshot.atlas.entities || []).length === 0 && mermaidCount > 0 ? "mermaid" : "er";
+    }
+    const isMermaid = effectiveKind === "mermaid";
+    document.querySelectorAll("button[data-atlas-canvas-kind]").forEach((btn) => {
+      const active = btn.getAttribute("data-atlas-canvas-kind") === effectiveKind;
+      toggleClass(btn, "is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    document.querySelectorAll("[data-atlas-er-only]").forEach((el) => { el.hidden = isMermaid; });
+    const erControls = document.querySelector("[data-atlas-er-controls]");
+    if (erControls) erControls.hidden = isMermaid;
+    const erViewport = document.querySelector("[data-atlas-canvas]");
+    if (erViewport) erViewport.hidden = isMermaid;
+    const hoverDock = document.querySelector("[data-atlas-hover-dock]");
+    if (hoverDock) hoverDock.hidden = isMermaid;
+
+    const mmdCanvas = document.querySelector("[data-atlas-mermaid-canvas]");
+    if (mmdCanvas) {
+      mmdCanvas.hidden = !isMermaid;
+      if (isMermaid) {
+        const docId = activePreviewDocId() || "";
+        const selectedIdx = state.selectedMermaidIdx;
+        const selectedNode = activeMermaidNodes[selectedIdx] || null;
+        const selectedSourcePre = selectedNode ? selectedNode.querySelector("[data-cm-mermaid-source]") : null;
+        const selectedCodeEl = selectedSourcePre ? selectedSourcePre.querySelector("code") : null;
+        const selectedRawCode = selectedCodeEl ? selectedCodeEl.textContent || "" : "";
+        const sig = docId + ":" + selectedIdx + ":" + mermaidCount + ":" + selectedRawCode;
+        if (mmdCanvas.getAttribute("data-atlas-mermaid-sig") !== sig) {
+          mmdCanvas.setAttribute("data-atlas-mermaid-sig", sig);
+          if (!selectedNode) {
+            mmdCanvas.innerHTML =
+              '<div class="atlas-canvas-empty"><p class="atlas-canvas-empty-title">この文書に Mermaid 図表はまだありません</p>' +
+              '<p class="atlas-canvas-empty-desc">仕様ドキュメント内に <code>\`\`\`mermaid</code> ブロック（ユースケース・シーケンス・状態遷移等）を記述すると、ここに広く表示されます。</p>' +
+              '<button type="button" class="atlas-btn atlas-btn-primary" data-atlas-edit-doc>この文書を編集</button></div>';
+          } else {
+            const pickerHtml = mermaidCount > 1
+              ? '<div class="atlas-mermaid-picker" role="tablist" aria-label="表示する図表を選択">' +
+                activeMermaidNodes.map((node, idx) => {
+                  const active = idx === selectedIdx;
+                  const label = getMermaidLabel(node, idx);
+                  return '<button type="button" role="tab" class="atlas-mermaid-pick-btn' + (active ? " is-active" : "") +
+                    '" aria-selected="' + active + '" data-atlas-mermaid-select="' + idx + '" title="' + esc(label) + '">' +
+                    esc(label) + "</button>";
+                }).join("") + "</div>"
+              : "";
+            const kind = selectedNode.getAttribute("data-cm-mermaid-kind") || "Diagram";
+            const titleLabel = getMermaidLabel(selectedNode, selectedIdx);
+            const badgeText = titleLabel.includes(kind) ? titleLabel : titleLabel + " · " + kind;
+            const cardHtml =
+              '<figure class="cm-mermaid" data-cm-mermaid data-cm-mermaid-center-idx="' + selectedIdx + '" data-cm-mermaid-kind="' + esc(kind) + '">' +
+              '<div class="cm-mermaid-bar"><span class="cm-mermaid-badge">' + esc(badgeText) + "</span>" +
+              '<div class="cm-mermaid-actions">' +
+              '<button type="button" class="cm-mermaid-btn" data-cm-mermaid-expand hidden>拡大</button>' +
+              '<button type="button" class="cm-mermaid-btn" data-cm-mermaid-source-toggle aria-pressed="false" hidden>原文</button>' +
+              "</div></div>" +
+              '<div class="cm-mermaid-render" data-cm-mermaid-render hidden></div>' +
+              '<div class="cm-mermaid-error" data-cm-mermaid-error role="alert" hidden></div>' +
+              '<pre class="cm-mermaid-source" data-cm-mermaid-source><code class="language-mermaid">' + esc(selectedRawCode) + "</code></pre>" +
+              "</figure>";
+            mmdCanvas.innerHTML = pickerHtml + cardHtml;
+          }
+        }
+      }
+    }
+  };
+
+  let mermaidRenderSeq = 0;
+  let mermaidInitedTheme = null;
+  const getMermaidApi = () => {
+    const m = typeof window !== "undefined" ? window.mermaid : null;
+    return m && typeof m.render === "function" ? m : null;
+  };
+  const currentMermaidTheme = () => (document.documentElement.dataset.theme === "light" ? "default" : "dark");
+  const ensureMermaidInit = (m, themeName) => {
+    if (mermaidInitedTheme === themeName) return;
+    if (typeof m.initialize === "function") {
+      m.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: themeName,
+        suppressErrorRendering: true,
+        flowchart: { htmlLabels: false },
+        sequence: { useMaxWidth: true },
+      });
+    }
+    mermaidInitedTheme = themeName;
+  };
+
+  const renderMermaidBlockEl = async (figure, force) => {
+    const m = getMermaidApi();
+    if (!m) return;
+    const themeName = currentMermaidTheme();
+    const sourcePre = figure.querySelector("[data-cm-mermaid-source]");
+    const codeEl = sourcePre ? sourcePre.querySelector("code") : null;
+    const renderBox = figure.querySelector("[data-cm-mermaid-render]");
+    const errorBox = figure.querySelector("[data-cm-mermaid-error]");
+    const expandBtn = figure.querySelector("[data-cm-mermaid-expand]");
+    const canvasBtn = figure.querySelector("[data-cm-mermaid-canvas]");
+    const sourceBtn = figure.querySelector("[data-cm-mermaid-source-toggle]");
+    if (!codeEl || !renderBox) return;
+
+    const source = (codeEl.textContent || "").trim();
+    const renderKey = themeName + "\\0" + source;
+    if (!force && figure.getAttribute("data-cm-mermaid-rendered") === renderKey) return;
+
+    ensureMermaidInit(m, themeName);
+    try {
+      const id = "cm-mmd-" + (++mermaidRenderSeq);
+      const out = await m.render(id, source);
+      const svg = typeof out === "string" ? out : (out && typeof out.svg === "string" ? out.svg : "");
+      if (!svg) throw new Error("Empty SVG output");
+      renderBox.innerHTML = svg;
+      renderBox.hidden = false;
+      if (errorBox) { errorBox.hidden = true; errorBox.textContent = ""; }
+      const showSource = sourceBtn && sourceBtn.getAttribute("aria-pressed") === "true";
+      if (sourcePre) sourcePre.hidden = !showSource;
+      if (expandBtn) expandBtn.hidden = false;
+      if (canvasBtn) canvasBtn.hidden = false;
+      if (sourceBtn) sourceBtn.hidden = false;
+      figure.setAttribute("data-cm-mermaid-rendered", renderKey);
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      renderBox.innerHTML = "";
+      renderBox.hidden = true;
+      if (sourcePre) sourcePre.hidden = false;
+      if (errorBox) {
+        errorBox.textContent = "Mermaid 構文エラー: " + msg;
+        errorBox.hidden = false;
+      }
+      if (expandBtn) expandBtn.hidden = true;
+      if (canvasBtn) canvasBtn.hidden = false;
+      if (sourceBtn) sourceBtn.hidden = true;
+      figure.setAttribute("data-cm-mermaid-rendered", "error:" + renderKey);
+    }
+  };
+
+  const renderVisibleMermaid = (force) => {
+    if (!getMermaidApi()) return;
+    const targets = [];
+    if (state.tab === "spec" && !state.rawMode) {
+      const activeArticle = Array.from(document.querySelectorAll("[data-cm-doc]")).find(
+        (el) => el.getAttribute("data-cm-doc") === activePreviewDocId(),
+      );
+      if (activeArticle && !activeArticle.hidden) {
+        activeArticle.querySelectorAll("[data-cm-mermaid]").forEach((el) => targets.push(el));
+      }
+    }
+    const mmdCanvas = document.querySelector("[data-atlas-mermaid-canvas]");
+    if (mmdCanvas && !mmdCanvas.hidden) {
+      mmdCanvas.querySelectorAll("[data-cm-mermaid]").forEach((el) => targets.push(el));
+    }
+    targets.forEach((el) => { void renderMermaidBlockEl(el, Boolean(force)); });
+  };
+
+  const mermaidModal = document.querySelector("[data-atlas-mermaid-modal]");
+  const mermaidModalTitle = document.querySelector("[data-atlas-mermaid-modal-title]");
+  const mermaidModalBody = document.querySelector("[data-atlas-mermaid-modal-body]");
+  const applyMermaidModalZoom = () => {
+    const stage = mermaidModalBody ? mermaidModalBody.querySelector("[data-atlas-mermaid-modal-stage]") : null;
+    if (stage) stage.style.transform = "scale(" + state.mermaidZoom.toFixed(2) + ")";
+  };
+  const openMermaidModal = (figure) => {
+    if (!mermaidModal || !mermaidModalBody) return;
+    const renderBox = figure.querySelector("[data-cm-mermaid-render]");
+    if (!renderBox || !renderBox.innerHTML) return;
+    const kind = figure.getAttribute("data-cm-mermaid-kind") || "Diagram";
+    if (mermaidModalTitle) mermaidModalTitle.textContent = "Mermaid · " + kind;
+    state.mermaidZoom = 1;
+    mermaidModalBody.innerHTML = '<div class="atlas-mermaid-modal-stage" data-atlas-mermaid-modal-stage>' + renderBox.innerHTML + "</div>";
+    applyMermaidModalZoom();
+    mermaidModal.hidden = false;
+  };
+  const closeMermaidModal = () => { if (mermaidModal) mermaidModal.hidden = true; };
+
   const applyAll = () => {
     applyDrawerUi();
     applyLeftPane();
     applyHoverAndCanvasHighlight();
     applyRightPane();
+    applyCanvasKindUi();
     applyCanvasFit();
+    renderVisibleMermaid(false);
   };
 
   const selectDoc = (docId, options) => {
     if (!getDocItem(docId)) return;
+    const changedDoc = state.selectedDocId !== docId;
     state.selectedDocId = docId;
+    if (changedDoc) state.selectedMermaidIdx = 0;
     const linked = getEntityForDoc(docId);
-    if (options && options.entity !== undefined) state.selectedEntity = options.entity;
-    else state.selectedEntity = linked ? linked.name : null;
+    if (options && options.entity !== undefined) {
+      state.selectedEntity = options.entity;
+      state.entityExplicit = Boolean(options.entity);
+    } else {
+      state.selectedEntity = linked ? linked.name : null;
+      state.entityExplicit = false;
+    }
     state.pinned = true;
     state.drawerOpen = false;
     if (options && options.tab) state.tab = options.tab;
     applyAll();
-    syncUrl();
+    syncUrl(Boolean(options && options.push !== undefined ? options.push : changedDoc));
   };
 
   const focusEntity = (entityName) => {
     const entity = getEntity(entityName);
     if (!entity) return;
+    const changedDoc = state.selectedDocId !== entity.docId;
     state.selectedEntity = entity.name;
+    state.entityExplicit = true;
     state.selectedDocId = entity.docId;
     state.pinned = true;
     applyAll();
-    syncUrl();
+    syncUrl(changedDoc);
     const node = Array.from(document.querySelectorAll("[data-atlas-entity]")).find(
       (el) => el.getAttribute("data-atlas-entity") === entity.name,
     );
@@ -1732,6 +2472,7 @@ const ATLAS_SCRIPT = `
       html.dataset.theme = html.dataset.theme === "light" ? "dark" : "light";
       try { localStorage.setItem("cm-theme", html.dataset.theme); } catch {}
       syncThemeBtn();
+      renderVisibleMermaid(true);
     });
   }
 
@@ -1785,17 +2526,17 @@ const ATLAS_SCRIPT = `
     if (refreshing) { pendingRefresh = true; return; }
     refreshing = true;
     try {
-      const response = await fetch(apiUrl("/api/atlas"), { cache: "no-store", headers: { accept: "application/json" } });
+      const response = await fetch(apiUrl("/atlas"), { cache: "no-store", headers: { accept: "application/json" } });
       if (!response.ok) throw new Error("HTTP " + response.status);
       snapshot = await response.json();
       if (selectAfterId) {
         state.selectedDocId = selectAfterId;
         const linked = getEntityForDoc(selectAfterId);
         state.selectedEntity = linked ? linked.name : null;
+        state.entityExplicit = false;
         state.pinned = true;
       }
       ensureValidSelection();
-      syncProjectControls();
       const alertBox = document.querySelector("[data-viewer-alert]");
       if (alertBox) {
         const warnings = snapshot.warnings || [];
@@ -1817,7 +2558,7 @@ const ATLAS_SCRIPT = `
       renderDocsArticles();
       applyModeUi();
       applyAll();
-      if (selectAfterId) syncUrl();
+      if (selectAfterId) syncUrl(true);
       stampUpdated();
       setLive("Live", "on");
     } catch {
@@ -1907,26 +2648,84 @@ const ATLAS_SCRIPT = `
     if (target && typeof target.matches === "function" && target.matches('[data-cm-filter="category"]')) {
       state.category = target.value || "";
       applyLeftPane();
-      return;
     }
-    if (target && typeof target.matches === "function" && target.matches("[data-atlas-project-select]")) {
-      const nextId = target.value || null;
-      if (nextId && nextId !== state.projectId) {
-        state.projectId = nextId;
-        state.selectedDocId = null;
-        state.selectedEntity = null;
-        state.pinned = false;
-        state.rawMode = false;
-        state.positions.clear();
-        syncProjectControls();
-        syncUrl();
-        refreshAtlas();
-      }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      const menu = document.querySelector("[data-atlas-project-menu]");
+      if (menu && menu.open) menu.open = false;
+      closeMermaidModal();
     }
   });
 
   // Click delegation
   document.addEventListener("click", (event) => {
+    const openMenu = document.querySelector("[data-atlas-project-menu]");
+    if (openMenu && openMenu.open && !closest(event.target, "[data-atlas-project-menu]")) {
+      openMenu.open = false;
+    }
+    const canvasKindBtn = closest(event.target, "button[data-atlas-canvas-kind]");
+    if (canvasKindBtn) {
+      state.canvasKind = canvasKindBtn.getAttribute("data-atlas-canvas-kind") || "er";
+      applyCanvasKindUi();
+      applyCanvasFit();
+      renderVisibleMermaid(false);
+      return;
+    }
+    const mmdSelectBtn = closest(event.target, "[data-atlas-mermaid-select]");
+    if (mmdSelectBtn) {
+      const idx = Number(mmdSelectBtn.getAttribute("data-atlas-mermaid-select"));
+      if (!Number.isNaN(idx) && idx >= 0) {
+        state.selectedMermaidIdx = idx;
+        applyCanvasKindUi();
+        renderVisibleMermaid(false);
+      }
+      return;
+    }
+    const mmdCanvasBtn = closest(event.target, "[data-cm-mermaid-canvas]");
+    if (mmdCanvasBtn) {
+      const figure = closest(mmdCanvasBtn, "[data-cm-mermaid]");
+      const activeArticle = Array.from(document.querySelectorAll("[data-cm-doc]")).find(
+        (el) => el.getAttribute("data-cm-doc") === activePreviewDocId(),
+      );
+      const idx = activeArticle && figure ? Array.from(activeArticle.querySelectorAll("[data-cm-mermaid]")).indexOf(figure) : 0;
+      state.selectedMermaidIdx = Math.max(0, idx);
+      state.canvasKind = "mermaid";
+      applyCanvasKindUi();
+      renderVisibleMermaid(false);
+      return;
+    }
+    const mmdExpandBtn = closest(event.target, "[data-cm-mermaid-expand]");
+    if (mmdExpandBtn) {
+      const figure = closest(mmdExpandBtn, "[data-cm-mermaid]");
+      if (figure) openMermaidModal(figure);
+      return;
+    }
+    const mmdSourceToggle = closest(event.target, "[data-cm-mermaid-source-toggle]");
+    if (mmdSourceToggle) {
+      const figure = closest(mmdSourceToggle, "[data-cm-mermaid]");
+      const sourcePre = figure ? figure.querySelector("[data-cm-mermaid-source]") : null;
+      if (sourcePre) {
+        const nextOpen = mmdSourceToggle.getAttribute("aria-pressed") !== "true";
+        mmdSourceToggle.setAttribute("aria-pressed", String(nextOpen));
+        sourcePre.hidden = !nextOpen;
+      }
+      return;
+    }
+    const mmdCloseBtn = closest(event.target, "[data-atlas-close-mermaid-modal]");
+    if (mmdCloseBtn) {
+      closeMermaidModal();
+      return;
+    }
+    const mmdZoomBtn = closest(event.target, "[data-atlas-mermaid-zoom]");
+    if (mmdZoomBtn) {
+      const action = mmdZoomBtn.getAttribute("data-atlas-mermaid-zoom");
+      if (action === "in") state.mermaidZoom = Math.min(2.5, state.mermaidZoom + 0.25);
+      else if (action === "out") state.mermaidZoom = Math.max(0.5, state.mermaidZoom - 0.25);
+      else state.mermaidZoom = 1;
+      applyMermaidModalZoom();
+      return;
+    }
     const erNode = closest(event.target, "[data-atlas-entity]");
     if (erNode) {
       const entityName = erNode.getAttribute("data-atlas-entity");
@@ -1941,7 +2740,9 @@ const ATLAS_SCRIPT = `
     }
     const indexBtn = closest(event.target, "[data-cm-select]");
     if (indexBtn) {
-      selectDoc(indexBtn.getAttribute("data-cm-select"), { tab: "spec" });
+      if (!isPlainLeftClick(event)) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      selectDoc(indexBtn.getAttribute("data-cm-select"), { tab: "spec", push: true });
       return;
     }
     const drawerToggle = closest(event.target, "[data-atlas-toggle-drawer]");
@@ -1980,6 +2781,7 @@ const ATLAS_SCRIPT = `
     if (tabBtn) {
       state.tab = tabBtn.getAttribute("data-atlas-tab") || "spec";
       applyRightPane();
+      renderVisibleMermaid(false);
       syncUrl();
       return;
     }
@@ -1992,10 +2794,11 @@ const ATLAS_SCRIPT = `
     }
     const wikiLink = closest(event.target, "a[data-cm-doc-link]");
     if (wikiLink) {
+      if (!isPlainLeftClick(event)) return;
       const docId = wikiLink.getAttribute("data-cm-doc-link");
       if (docId && getDocItem(docId)) {
-        event.preventDefault();
-        selectDoc(docId, { tab: "spec" });
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        selectDoc(docId, { tab: "spec", push: true });
       }
       return;
     }
@@ -2036,6 +2839,7 @@ const ATLAS_SCRIPT = `
         state.rawMode = !state.rawMode;
       }
       applyRightPane();
+      renderVisibleMermaid(false);
       syncUrl();
       return;
     }
@@ -2043,9 +2847,10 @@ const ATLAS_SCRIPT = `
     if (unpinBtn) {
       state.pinned = false;
       state.selectedEntity = null;
+      state.entityExplicit = false;
       applyRightPane();
       applyHoverAndCanvasHighlight();
-      syncUrl();
+      syncUrl(false);
       return;
     }
     const focusBtn = closest(event.target, "[data-atlas-focus-entity]");
@@ -2120,6 +2925,15 @@ const ATLAS_SCRIPT = `
       }
       return;
     }
+    const insertMermaidBtn = closest(event.target, "[data-atlas-insert-mermaid]");
+    if (insertMermaidBtn && form) {
+      const bodyEl = form.querySelector('[name="body"]');
+      if (bodyEl) {
+        const tpl = '\\n\\n\`\`\`mermaid\\nflowchart LR\\n  User((利用者))\\n  subgraph System[対象システム]\\n    UC1([仕様を閲覧する])\\n    UC2([図表を更新する])\\n  end\\n  User --> UC1\\n  UC1 --> UC2\\n\`\`\`';
+        bodyEl.value = (bodyEl.value || "") + tpl;
+      }
+      return;
+    }
     const tocLink = closest(event.target, "a[data-cm-toc]");
     if (tocLink) {
       const heading = document.getElementById((tocLink.getAttribute("href") || "").slice(1));
@@ -2148,7 +2962,7 @@ const ATLAS_SCRIPT = `
       const expected = getVal("expectedUpdatedAt").trim();
       if (state.modalEditId && expected) bodyPayload.expectedUpdatedAt = expected;
       try {
-        const res = await fetch(apiUrl("/api/documents"), {
+        const res = await fetch(apiUrl("/documents"), {
           method: "POST",
           headers: { "content-type": "application/json", accept: "application/json" },
           body: JSON.stringify(bodyPayload),
@@ -2171,8 +2985,31 @@ const ATLAS_SCRIPT = `
   applyModeUi();
   applyAll();
   stampUpdated();
+  const mermaidScriptEl = document.querySelector("[data-atlas-mermaid-script]");
+  if (mermaidScriptEl && typeof mermaidScriptEl.addEventListener === "function") {
+    mermaidScriptEl.addEventListener("load", () => renderVisibleMermaid(true));
+  }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("load", () => renderVisibleMermaid(false));
     window.addEventListener("resize", applyCanvasFit);
+    window.addEventListener("popstate", () => {
+      const next = parseRouteLocation();
+      if (next.projectId && state.projectId && next.projectId !== state.projectId) {
+        location.reload();
+        return;
+      }
+      const nextParams = next.params;
+      state.mode = validMode(nextParams.get("mode")) || "context";
+      state.tab = validTab(nextParams.get("tab")) || "spec";
+      state.selectedDocId = next.docId || nextParams.get("doc") || (snapshot.documents[0] ? snapshot.documents[0].document.id : null);
+      const nextEntity = nextParams.get("entity");
+      state.selectedEntity = nextEntity || (state.selectedDocId && getEntityForDoc(state.selectedDocId) ? getEntityForDoc(state.selectedDocId).name : null);
+      state.entityExplicit = Boolean(nextEntity);
+      state.pinned = Boolean(next.docId || nextParams.get("doc") || nextEntity);
+      ensureValidSelection();
+      applyModeUi();
+      applyAll();
+    });
   }
   if (!state.fitZoom && state.selectedEntity) {
     const initialNode = Array.from(document.querySelectorAll("[data-atlas-entity]")).find(
@@ -2183,13 +3020,13 @@ const ATLAS_SCRIPT = `
     }
   }
 
-  // SSE live refresh
+  // SSE live refresh (scoped strictly to this project)
   if (typeof EventSource === "undefined") {
     setLive("Live不可", "off");
     return;
   }
   let connectedBefore = false;
-  const events = new EventSource("/api/events");
+  const events = new EventSource(apiUrl("/events"));
   events.addEventListener("ready", (event) => {
     let watching = true;
     try { watching = JSON.parse(event.data || "{}").watching !== false; } catch {}

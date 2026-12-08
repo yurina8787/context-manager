@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  detectMermaidDiagramKind,
   extractEntitiesFromMarkdown,
   extractToc,
   extractWikiLinks,
@@ -464,5 +465,44 @@ describe("extractEntitiesFromMarkdown", () => {
         "er[1][1].relations[0].to",
       ]),
     );
+  });
+});
+
+describe("Mermaid fenced block rendering", () => {
+  it("detects diagram kinds and renders progressive-enhancement figures with strictly escaped source", () => {
+    const markdown = [
+      "## Use Case",
+      "",
+      "```mermaid",
+      "%% comment line",
+      "flowchart LR",
+      '  User((利用者)) --> UC1(["<script>alert(1)</script>注文作成"])',
+      '  click UC1 "javascript:alert(1)"',
+      "```",
+      "",
+      "```mermaid",
+      "sequenceDiagram",
+      "  ユーザー->>API: 注文送信",
+      "```",
+      "",
+      "```mermaid",
+      "stateDiagram-v2",
+      "  [*] --> 下書き",
+      "```",
+    ].join("\n");
+
+    const html = renderMarkdownToSafeHtml(markdown);
+
+    expect(detectMermaidDiagramKind("flowchart LR\n  A-->B")).toBe("Flowchart");
+    expect(detectMermaidDiagramKind("%% comment\nsequenceDiagram\n  A->>B: hi")).toBe("Sequence");
+    expect(detectMermaidDiagramKind("stateDiagram-v2\n  [*] --> Active")).toBe("State");
+    expect(html).toContain('data-cm-mermaid data-cm-mermaid-kind="Flowchart"');
+    expect(html).toContain('data-cm-mermaid data-cm-mermaid-kind="Sequence"');
+    expect(html).toContain('data-cm-mermaid data-cm-mermaid-kind="State"');
+    expect(html).toContain("Mermaid · Flowchart");
+    expect(html).toContain("Mermaid · Sequence");
+    expect(html).toContain("Mermaid · State");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
   });
 });

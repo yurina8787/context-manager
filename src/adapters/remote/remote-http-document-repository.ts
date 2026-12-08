@@ -1,3 +1,4 @@
+import { projectApiPath } from "../../app/atlas-routes.js";
 import type { SyncOutcome } from "../../app/workspace-registry.js";
 import type { ProjectId } from "../../contracts/workspace-schemas.js";
 import type { DocumentRepository, SaveOptions } from "../../domain/ports.js";
@@ -50,7 +51,11 @@ export class RemoteHttpDocumentRepository implements DocumentRepository {
   }
 
   async list(): Promise<Result<DocumentListResult>> {
-    const res = await this.#request<DocumentListResult>("GET", "api/documents", { full: "1" });
+    const endpoint =
+      this.#remoteProject !== undefined
+        ? projectApiPath(this.#remoteProject, "documents").slice(1)
+        : "api/documents";
+    const res = await this.#request<DocumentListResult>("GET", endpoint, { full: "1" });
     if (!res.ok) {
       return res;
     }
@@ -61,10 +66,11 @@ export class RemoteHttpDocumentRepository implements DocumentRepository {
   }
 
   async getById(id: DocumentId): Promise<Result<ContextDocument>> {
-    const res = await this.#request<{ readonly document: ContextDocument }>(
-      "GET",
-      `api/documents/${encodeURIComponent(id)}`,
-    );
+    const endpoint =
+      this.#remoteProject !== undefined
+        ? projectApiPath(this.#remoteProject, `documents/${encodeURIComponent(id)}`).slice(1)
+        : `api/documents/${encodeURIComponent(id)}`;
+    const res = await this.#request<{ readonly document: ContextDocument }>("GET", endpoint);
     if (!res.ok) {
       return res;
     }
@@ -85,7 +91,11 @@ export class RemoteHttpDocumentRepository implements DocumentRepository {
       body: document.body,
       ...(options?.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: options.expectedUpdatedAt } : {}),
     };
-    const res = await this.#request<{ readonly document: ContextDocument }>("POST", "api/documents", {}, payload);
+    const endpoint =
+      this.#remoteProject !== undefined
+        ? projectApiPath(this.#remoteProject, "documents").slice(1)
+        : "api/documents";
+    const res = await this.#request<{ readonly document: ContextDocument }>("POST", endpoint, {}, payload);
     if (!res.ok) {
       return res;
     }
@@ -96,10 +106,11 @@ export class RemoteHttpDocumentRepository implements DocumentRepository {
   }
 
   async delete(id: DocumentId): Promise<Result<DocumentId>> {
-    const res = await this.#request<{ readonly id: DocumentId }>(
-      "DELETE",
-      `api/documents/${encodeURIComponent(id)}`,
-    );
+    const endpoint =
+      this.#remoteProject !== undefined
+        ? projectApiPath(this.#remoteProject, `documents/${encodeURIComponent(id)}`).slice(1)
+        : `api/documents/${encodeURIComponent(id)}`;
+    const res = await this.#request<{ readonly id: DocumentId }>("DELETE", endpoint);
     if (!res.ok) {
       return res;
     }
@@ -108,7 +119,7 @@ export class RemoteHttpDocumentRepository implements DocumentRepository {
 
   async sync(): Promise<Result<SyncOutcome>> {
     const targetProject = this.#remoteProject ?? this.#projectId;
-    return this.#request<SyncOutcome>("POST", `api/projects/${encodeURIComponent(targetProject)}/sync`);
+    return this.#request<SyncOutcome>("POST", projectApiPath(targetProject, "sync").slice(1));
   }
 
   async #request<T>(
@@ -118,9 +129,6 @@ export class RemoteHttpDocumentRepository implements DocumentRepository {
     jsonBody?: unknown,
   ): Promise<Result<T>> {
     const url = new URL(relativePath, this.#baseUrl);
-    if (this.#remoteProject !== undefined && !relativePath.startsWith("api/projects/")) {
-      url.searchParams.set("project", this.#remoteProject);
-    }
     for (const [key, value] of Object.entries(extraParams)) {
       url.searchParams.set(key, value);
     }

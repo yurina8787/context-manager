@@ -2,6 +2,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { projectBasePath } from "../../app/atlas-routes.js";
 import { ContextService, type UpsertOutcome } from "../../app/context-service.js";
 import {
   type ProjectEntry,
@@ -648,6 +649,9 @@ async function serve(registry: WorkspaceRegistry, values: Values): Promise<numbe
       : `${projects.length} projects (default: ${registry.defaultProjectId})`;
   const authLabel = authToken !== undefined ? ", auth: token" : "";
   process.stdout.write(`Viewer running at ${url} (${label}${authLabel})\n`);
+  for (const proj of projects) {
+    process.stdout.write(`  - ${proj.id}: ${new URL(projectBasePath(proj.id), url).href}\n`);
+  }
   await new Promise<void>((resolve) => {
     const stop = () => {
       void viewer.close().finally(resolve);

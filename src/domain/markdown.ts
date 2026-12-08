@@ -951,6 +951,9 @@ function renderBlock(block: Block, state: RenderState, tight: boolean): string {
       if (block.language.toLowerCase() === "er") {
         return `<details class="cm-er-def"><summary>ER 定義 (JSON)</summary>${pre}</details>`;
       }
+      if (block.language.toLowerCase() === "mermaid") {
+        return renderMermaidBlock(block.code);
+      }
       return pre;
     }
     case "blockquote":
@@ -981,6 +984,60 @@ function renderBlock(block: Block, state: RenderState, tight: boolean): string {
     case "rule":
       return "<hr>";
   }
+}
+
+const MERMAID_KIND_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^(?:flowchart|graph)\b/i, "Flowchart"],
+  [/^sequenceDiagram\b/i, "Sequence"],
+  [/^stateDiagram(?:-v2)?\b/i, "State"],
+  [/^classDiagram\b/i, "Class"],
+  [/^erDiagram\b/i, "ER"],
+  [/^gantt\b/i, "Gantt"],
+  [/^journey\b/i, "Journey"],
+  [/^mindmap\b/i, "Mindmap"],
+  [/^timeline\b/i, "Timeline"],
+  [/^gitGraph\b/i, "GitGraph"],
+  [/^pie\b/i, "Pie"],
+  [/^C4(?:Context|Container|Component|Dynamic|Deployment)\b/i, "C4"],
+  [/^quadrantChart\b/i, "Quadrant"],
+  [/^requirementDiagram\b/i, "Requirement"],
+  [/^xychart(?:-beta)?\b/i, "XYChart"],
+];
+
+export function detectMermaidDiagramKind(code: string): string {
+  for (const rawLine of code.split("\n")) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("%%")) {
+      continue;
+    }
+    for (const [pattern, label] of MERMAID_KIND_PATTERNS) {
+      if (pattern.test(line)) {
+        return label;
+      }
+    }
+    break;
+  }
+  return "Diagram";
+}
+
+function renderMermaidBlock(code: string): string {
+  const kind = detectMermaidDiagramKind(code);
+  const escapedKind = escapeHtml(kind);
+  return [
+    `<figure class="cm-mermaid" data-cm-mermaid data-cm-mermaid-kind="${escapedKind}">`,
+    '<div class="cm-mermaid-bar">',
+    `<span class="cm-mermaid-badge">Mermaid · ${escapedKind}</span>`,
+    '<div class="cm-mermaid-actions">',
+    '<button type="button" class="cm-mermaid-btn" data-cm-mermaid-canvas hidden>中央で表示</button>',
+    '<button type="button" class="cm-mermaid-btn" data-cm-mermaid-expand hidden>拡大</button>',
+    '<button type="button" class="cm-mermaid-btn" data-cm-mermaid-source-toggle aria-pressed="false" hidden>原文</button>',
+    "</div>",
+    "</div>",
+    '<div class="cm-mermaid-render" data-cm-mermaid-render hidden></div>',
+    '<div class="cm-mermaid-error" data-cm-mermaid-error role="alert" hidden></div>',
+    `<pre class="cm-mermaid-source" data-cm-mermaid-source><code class="language-mermaid">${escapeHtml(code)}</code></pre>`,
+    "</figure>",
+  ].join("");
 }
 
 function renderBlockquote(blocks: readonly Block[], state: RenderState): string {

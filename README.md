@@ -6,7 +6,7 @@
 
 - **Context Atlas ライブビューア**
   - **T3 Preview パネル向けレスポンシブ設計**: 縦長パネル（幅 `<= 1040px`）では、上部に全体表示の ER キャンバス、下部に詳細タブ、左上の `索引` ボタンから開くスライドオーバードロワーへ自動切り替え。横長画面（`> 1040px`）では 3 ペインを並列表示します。
-  - **`dynamic-er` キャンバス**: Markdown 内の ```` ```er ```` JSON ブロックから決定論的なレイヤー型 ER 図を自動生成します。双方向リレーション線の分離、`コンテキスト` / `論理` / `物理` 表示切替、`全体` / `100%` ズーム切替、ノードのドラッグ配置に対応。テーブルをホバーすると接続された辺と隣接テーブルだけを強調表示し（図を覆うオーバーレイは出ません）、クリックすると選択状態になって詳細（縦長パネルでは `ER詳細` タブ、横長画面では下部ドック）を表示します。
+  - **`dynamic-er` & Mermaid 図表キャンバス**: Markdown 内の ```` ```er ```` JSON ブロックから決定論的なレイヤー型 ER 図を自動生成するのに加え、```` ```mermaid ```` ブロック（ユースケース図・シーケンス図・状態遷移図・フローチャート等）もローカル配信の Mermaid ランタイム（外部 CDN 不使用・`securityLevel: "strict"`・Dark/Light テーマ連動）で描画します。中央キャンバスの `ER図` / `図表` 切替、右ペイン内のインライン表示、拡大ズームモーダル、原文トグル、構文エラー時の原文フォールバックに対応しています。
   - **コンテキスト索引**: `仕様` (`spec`)、`Skills` (`skill`)、`決定` (`decision`)、`設計・ガイド` (`architecture` / `guide` / `reference` / `note`) でグルーピング。全文検索、`すべて` / `ERと接続` スコープ切替、カテゴリ絞り込み、孤立文書・更新状態のステータスバーを備えます。
   - **複数プロジェクト切替 & リモート Git 同期**: 設定ファイル（`~/.config/context-manager/config.json`）に複数のローカルディレクトリやリモート Git リポジトリを登録しておくと、トップバーのドロップダウンから 1 画面で切り替えられ、Git プロジェクトでは `同期` ボタンで最新仕様をワンクリック取得できます（`autoPush: true` で編集時の自動 commit / push にも対応）。
   - **詳細ペイン**:
@@ -78,7 +78,7 @@ node dist/adapters/cli/main.js projects list
 node dist/adapters/cli/main.js projects sync
 ```
 
-- Web UI ではトップバーのプルダウンからプロジェクトを切り替えられ（URL: `/?project=shared-specs&doc=...&entity=...`）、Git / Remote ソース選択時は `同期` ボタンが表示されます。
+- Web UI ではトップ `/`（複数プロジェクト時）または `/projects` にプロジェクト一覧ハブが表示され、各プロジェクトは独立した URL（`/projects/<projectId>`・`/projects/<projectId>/docs/<docId>`）を持ちます。ヘッダーのプロジェクトメニューや文書一覧はすべて実リンク（`<a href>`）のため、新規タブ起動・URL共有・戻る／進むがそのまま機能し、Git / Remote ソース選択時は `同期` ボタンが表示されます（旧 `/?project=...&doc=...` URL は正規 URL へ自動リダイレクトされます）。
 - 開発中に MCP（`context-manager mcp`）を起動すると、現在の作業ディレクトリや `git remote origin` から該当プロジェクトを自動選択し、必要に応じて他プロジェクトも `project` 引数で横断参照できます。`remote` プロジェクトでは `context_get_atlas` が共有 Web アプリの直接リンク（`remoteWebUrl`）も返します。
 - `--auto-push` を付けて登録した Git プロジェクトは、UI・CLI・MCP からの保存時に自動で commit & push します。
 
@@ -112,10 +112,10 @@ node <repo>/dist/adapters/cli/main.js serve --dir ./docs/context --port 4173
 
 T3 Code の Preview パネル（Linux/Windows: `Ctrl + Shift + J`、Mac: `Cmd + Shift + J`）またはブラウザで次を開きます。
 
-- `http://127.0.0.1:4173/`
-- 文書・ER エンティティ・表示モード・タブ指定のディープリンク:
-  `http://127.0.0.1:4173/?doc=context-document-spec&entity=ContextDocument&mode=context&tab=er`
-  （`mode`: `context` | `logical` | `physical`、`tab`: `er` | `spec` | `backlinks` | `diagnostics`）
+- プロジェクト一覧 / 単一プロジェクト入口: `http://127.0.0.1:4173/`（単一プロジェクト時は `/projects/default` へリダイレクト、複数プロジェクト時は一覧ハブを表示）
+- プロジェクト別・文書別パーマリンク:
+  `http://127.0.0.1:4173/projects/default/docs/context-document-spec?entity=ContextDocument&mode=physical&tab=er`
+  （プロジェクト・文書IDはパスで独立。省略可能な表示ヒントのみクエリ：`entity`, `mode=logical|physical`, `tab=er|backlinks|diagnostics`。検索やタグ・カテゴリ絞り込みはプロジェクト内の画面状態に留まります）
 
 T3 Code からワンクリック起動したい場合は、プロジェクトの **Scripts** 設定に上記 `serve` コマンドを登録しておけます。
 

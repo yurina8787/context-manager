@@ -1,8 +1,9 @@
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
-import { renderViewerPage } from "../../src/adapters/http/viewer-page.js";
+import { renderProjectsHubPage, renderViewerPage } from "../../src/adapters/http/viewer-page.js";
 import { InMemoryDocumentRepository } from "../../src/adapters/memory/in-memory-document-repository.js";
 import { ContextService } from "../../src/app/context-service.js";
+import type { ProjectId } from "../../src/contracts/workspace-schemas.js";
 import { FakeClock } from "../support/clock.js";
 import { documentId, makeDocument } from "../support/documents.js";
 
@@ -684,5 +685,384 @@ describe("Context Atlas viewer page", () => {
     expect(fetchCalls[0]?.init?.method).toBe("POST");
     expect(fetchCalls[1]?.url).toBe("/api/atlas");
     expect(modal.hidden).toBe(true);
+  });
+
+  it("renders project-scoped real links, keeps URLs free of query/tag pollution, supports pushState/popstate, and renders project hub cards safely", async () => {
+    const snapshot = await buildSampleSnapshot();
+    const projects = [
+      { id: "shop-api" as ProjectId, name: "Shop API", kind: "local" as const, location: "/repos/shop/docs/context", syncable: false },
+      { id: "commit-port" as ProjectId, name: "Commit Port", kind: "git" as const, location: "https://example.com/cp.git", syncable: true },
+    ];
+    const html = renderViewerPage({
+      title: "Context Atlas",
+      docsDir: "/repos/shop/docs/context",
+      snapshot,
+      projects,
+      activeProject: projects[0]!,
+    });
+    const outsideScripts = html.replace(/<script(?: [^>]*)?>[\s\S]*?<\/script>/g, "");
+
+    expect(outsideScripts).toContain('data-atlas-project-menu');
+    expect(outsideScripts).toContain('href="/projects/shop-api"');
+    expect(outsideScripts).toContain('href="/projects/commit-port"');
+    expect(outsideScripts).toContain('href="/projects/shop-api/docs/order-spec"');
+    expect(outsideScripts).toContain('href="/projects/shop-api/docs/customer-spec" class="cm-wikilink"');
+
+    // Run client script in VM with pushState + popstate to verify clean URL transitions and modifier-click preservation
+    const scripts = extractScriptBodies(html);
+    const stateJson = scripts.find((s) => s.attrs.includes("data-atlas-state"))?.body ?? "{}";
+    const mainScript = scripts.find((s) => s.body.includes("data-atlas-hover-dock"))?.body ?? "";
+
+    const body = new FakeElement("body");
+    const root = new FakeElement("div", { "data-atlas-root": "", "data-atlas-mode": "context" });
+    const search = new FakeElement("input", { "data-cm-search": "" });
+    const detailTitle = new FakeElement("h1", { "data-atlas-detail-title": "" });
+    const linkOrder = new FakeElement("a", { href: "/projects/shop-api/docs/order-spec", "data-cm-select": "order-spec" });
+    const linkCustomer = new FakeElement("a", { href: "/projects/shop-api/docs/customer-spec", "data-cm-select": "customer-spec" });
+    const stateScript = new FakeElement("script", { "data-atlas-state": "" }, stateJson);
+    root.append(search, detailTitle, linkOrder, linkCustomer, stateScript);
+    body.append(root);
+
+    const docListeners = new Map<string, Array<(event: unknown) => void>>();
+    const winListeners = new Map<string, Array<(event: unknown) => void>>();
+    const historyStack = ["http://127.0.0.1:4173/projects/shop-api/docs/order-spec"];
+    let historyIdx = 0;
+    const fakeDocument = {
+      documentElement: new FakeElement("html"),
+      querySelectorAll: (selector: string) => body.querySelectorAll(selector),
+      querySelector: (selector: string) => body.querySelector(selector),
+      getElementById: () => null,
+      addEventListener: (type: string, listener: (event: unknown) => void) => {
+        const list = docListeners.get(type) ?? [];
+        list.push(listener);
+        docListeners.set(type, list);
+      },
+      dispatchEvent: (event: Record<string, unknown>) => {
+        for (const listener of docListeners.get(String(event.type)) ?? []) {
+          listener(event);
+        }
+      },
+    };
+    const fakeWindow: Record<string, unknown> = {
+      document: fakeDocument,
+      location: {
+        get href() {
+          return historyStack[historyIdx] ?? historyStack[0]!;
+        },
+        reload: () => {},
+      },
+      history: {
+        state: null,
+        pushState: (_s: unknown, _t: string, url: string) => {
+          historyStack.splice(historyIdx + 1);
+          historyStack.push(url);
+          historyIdx = historyStack.length - 1;
+        },
+        replaceState: (_s: unknown, _t: string, url: string) => {
+          historyStack[historyIdx] = url;
+        },
+      },
+      addEventListener: (type: string, listener: (event: unknown) => void) => {
+        const list = winListeners.get(type) ?? [];
+        list.push(listener);
+        winListeners.set(type, list);
+      },
+      URL,
+      URLSearchParams,
+      Array,
+      Set,
+      Map,
+      JSON,
+      Date,
+      Math,
+      String,
+      Boolean,
+      setTimeout: (fn: () => void) => { fn(); return 0; },
+    };
+    fakeWindow.window = fakeWindow;
+
+    vm.runInContext(mainScript, vm.createContext(fakeWindow));
+
+    // Plain left-click switches doc and pushes clean path URL without ?project= or ?mode=context or ?tab=spec
+    let plainPrevented = false;
+    fakeDocument.dispatchEvent({
+      type: "click",
+      target: linkCustomer,
+      button: 0,
+      preventDefault: () => {
+        plainPrevented = true;
+      },
+    });
+    expect(plainPrevented).toBe(true);
+    expect(detailTitle.textContent).toBe("顧客仕様");
+    expect(historyStack[historyIdx]).toBe("http://127.0.0.1:4173/projects/shop-api/docs/customer-spec");
+
+    // Cmd+click (metaKey) does NOT prevent default so browser natively opens the permalink in a new tab
+    let cmdPrevented = false;
+    fakeDocument.dispatchEvent({
+      type: "click",
+      target: linkOrder,
+      button: 0,
+      metaKey: true,
+      preventDefault: () => {
+        cmdPrevented = true;
+      },
+    });
+    expect(cmdPrevented).toBe(false);
+    expect(detailTitle.textContent).toBe("顧客仕様");
+
+    // Typing search / tag filter does NOT pollute the URL
+    search.value = "billing";
+    fakeDocument.dispatchEvent({ type: "input", target: search });
+    expect(historyStack[historyIdx]).toBe("http://127.0.0.1:4173/projects/shop-api/docs/customer-spec");
+
+    // Browser Back (popstate) restores order-spec
+    historyIdx -= 1;
+    for (const listener of winListeners.get("popstate") ?? []) {
+      listener({ type: "popstate" });
+    }
+    expect(detailTitle.textContent).toBe("注文仕様");
+
+    // Hub page renders clickable cards, MCP connection guide with serverOrigin & authRequired, and escapes hostile names
+    const hubHtml = renderProjectsHubPage({
+      title: "Context Atlas",
+      serverOrigin: "https://atlas.example.com",
+      authRequired: true,
+      cards: [
+        {
+          project: { ...projects[0]!, name: "Shop <script>alert(1)</script>" },
+          isDefault: true,
+          url: "/projects/shop-api",
+          documentCount: 3,
+          entityCount: 2,
+          diagnosticCount: 0,
+        },
+      ],
+    });
+    expect(hubHtml).toContain('href="/projects/shop-api"');
+    expect(hubHtml).toContain("data-hub-mcp-guide");
+    expect(hubHtml).toContain("https://atlas.example.com");
+    expect(hubHtml).toContain("--remote-project shop-api");
+    expect(hubHtml).toContain("--token-env CONTEXT_ATLAS_TOKEN");
+    expect(hubHtml).toContain("context_get_atlas");
+    expect(hubHtml).not.toContain("<script>alert(1)</script>");
+    expect(hubHtml).toContain("Shop &lt;script&gt;alert(1)&lt;/script&gt;");
+
+    const noAuthHubHtml = renderProjectsHubPage({
+      title: "Context Atlas",
+      serverOrigin: "http://127.0.0.1:4173",
+      authRequired: false,
+      cards: [
+        {
+          project: projects[0]!,
+          isDefault: true,
+          url: "/projects/shop-api",
+        },
+      ],
+    });
+    const noAuthOutsideScripts = noAuthHubHtml.replace(/<script(?: [^>]*)?>[\s\S]*?<\/script>/g, "");
+    expect(noAuthOutsideScripts).not.toContain("--token-env CONTEXT_ATLAS_TOKEN");
+  });
+
+  it("renders Mermaid diagrams with strict security, isolates syntax errors, re-renders on theme toggle, supports center canvas & expand modal, and inserts template", async () => {
+    const docs = [
+      makeDocument({
+        id: "usecase-doc",
+        title: "ユースケース図",
+        category: "spec",
+        body: [
+          "```mermaid",
+          "flowchart LR",
+          "  User((利用者)) --> UC1([注文を作成する])",
+          "```",
+          "",
+          "```mermaid",
+          "broken-diagram-syntax",
+          "```",
+        ].join("\n"),
+      }),
+    ];
+    const service = new ContextService({ repository: new InMemoryDocumentRepository(docs), clock: new FakeClock() });
+    const snapRes = await service.getAtlas();
+    if (!snapRes.ok) throw new Error(snapRes.error.message);
+    const snapshot = snapRes.value;
+
+    const html = renderViewerPage({ title: "Context Atlas", docsDir: "/repo/docs/context", snapshot });
+    const scripts = extractScriptBodies(html);
+    const stateJson = scripts.find((s) => s.attrs.includes("data-atlas-state"))?.body ?? "{}";
+    const mainScript = scripts.find((s) => s.body.includes("data-atlas-hover-dock"))?.body ?? "";
+
+    const body = new FakeElement("body");
+    const root = new FakeElement("div", { "data-atlas-root": "", "data-atlas-mode": "context" });
+    const themeBtn = new FakeElement("button", { "data-viewer-theme": "" });
+    const canvasBtnEr = new FakeElement("button", { "data-atlas-canvas-kind": "er" });
+    const canvasBtnMmd = new FakeElement("button", { "data-atlas-canvas-kind": "mermaid" });
+    const mmdCount = new FakeElement("span", { "data-atlas-mermaid-count": "" });
+    const erViewport = new FakeElement("div", { "data-atlas-canvas": "" });
+    const mmdCanvas = new FakeElement("div", { "data-atlas-mermaid-canvas": "" });
+    const mmdModal = new FakeElement("div", { "data-atlas-mermaid-modal": "" });
+    mmdModal.hidden = true;
+    const mmdModalTitle = new FakeElement("h2", { "data-atlas-mermaid-modal-title": "" });
+    const mmdModalBody = new FakeElement("div", { "data-atlas-mermaid-modal-body": "" });
+    const mmdZoomIn = new FakeElement("button", { "data-atlas-mermaid-zoom": "in" });
+    const mmdCloseBtn = new FakeElement("button", { "data-atlas-close-mermaid-modal": "" });
+    mmdModal.append(mmdModalTitle, mmdModalBody, mmdZoomIn, mmdCloseBtn);
+
+    const form = new FakeElement("form", { "data-atlas-form": "" });
+    const bodyTextarea = new FakeElement("textarea", { name: "body" });
+    const insertMermaidBtn = new FakeElement("button", { "data-atlas-insert-mermaid": "" });
+    form.append(bodyTextarea, insertMermaidBtn);
+
+    const article = new FakeElement("article", { "data-cm-doc": "usecase-doc" });
+    const makeFigure = (kind: string, code: string) => {
+      const fig = new FakeElement("figure", { "data-cm-mermaid": "", "data-cm-mermaid-kind": kind });
+      const canvasBtn = new FakeElement("button", { "data-cm-mermaid-canvas": "" });
+      canvasBtn.hidden = true;
+      const expandBtn = new FakeElement("button", { "data-cm-mermaid-expand": "" });
+      expandBtn.hidden = true;
+      const sourceBtn = new FakeElement("button", { "data-cm-mermaid-source-toggle": "", "aria-pressed": "false" });
+      sourceBtn.hidden = true;
+      const renderBox = new FakeElement("div", { "data-cm-mermaid-render": "" });
+      renderBox.hidden = true;
+      const errorBox = new FakeElement("div", { "data-cm-mermaid-error": "" });
+      errorBox.hidden = true;
+      const sourcePre = new FakeElement("pre", { "data-cm-mermaid-source": "" });
+      const codeEl = new FakeElement("code", { class: "language-mermaid" }, code);
+      sourcePre.append(codeEl);
+      fig.append(canvasBtn, expandBtn, sourceBtn, renderBox, errorBox, sourcePre);
+      return { fig, canvasBtn, expandBtn, sourceBtn, renderBox, errorBox, sourcePre };
+    };
+    const okFig = makeFigure("Flowchart", "flowchart LR\n  User((利用者)) --> UC1([注文を作成する])");
+    const badFig = makeFigure("Diagram", "broken-diagram-syntax");
+    article.append(okFig.fig, badFig.fig);
+
+    const stateScript = new FakeElement("script", { "data-atlas-state": "" }, stateJson);
+    root.append(themeBtn, canvasBtnEr, canvasBtnMmd, mmdCount, erViewport, mmdCanvas, mmdModal, form, article, stateScript);
+    body.append(root);
+
+    const initCalls: Array<Record<string, unknown>> = [];
+    const renderCalls: Array<{ id: string; code: string }> = [];
+    const docListeners = new Map<string, Array<(event: unknown) => void>>();
+    const themeListeners: Array<() => void> = [];
+    themeBtn.addEventListener = ((type: string, fn: () => void) => {
+      if (type === "click") themeListeners.push(fn);
+    }) as typeof themeBtn.addEventListener;
+
+    const fakeDocument = {
+      documentElement: new FakeElement("html"),
+      querySelectorAll: (selector: string) => body.querySelectorAll(selector),
+      querySelector: (selector: string) => body.querySelector(selector),
+      getElementById: () => null,
+      addEventListener: (type: string, listener: (event: unknown) => void) => {
+        const list = docListeners.get(type) ?? [];
+        list.push(listener);
+        docListeners.set(type, list);
+      },
+      dispatchEvent: (event: Record<string, unknown>) => {
+        for (const listener of docListeners.get(String(event.type)) ?? []) {
+          listener(event);
+        }
+      },
+    };
+    fakeDocument.documentElement.dataset.theme = "dark";
+    let currentUrl = "http://127.0.0.1:4173/projects/default/docs/usecase-doc";
+    const fakeWindow: Record<string, unknown> = {
+      document: fakeDocument,
+      location: { get href() { return currentUrl; } },
+      history: { state: null, replaceState: (_s: unknown, _t: string, url: string) => { currentUrl = url; } },
+      mermaid: {
+        initialize: (cfg: Record<string, unknown>) => { initCalls.push(cfg); },
+        render: async (id: string, code: string) => {
+          renderCalls.push({ id, code });
+          if (code.includes("broken-diagram-syntax")) {
+            throw new Error("Parse error on line 1");
+          }
+          return { svg: `<svg data-rendered="${id}"><text>${code.slice(0, 12)}</text></svg>` };
+        },
+      },
+      URL,
+      URLSearchParams,
+      Array,
+      Set,
+      Map,
+      JSON,
+      Date,
+      Math,
+      String,
+      Boolean,
+      setTimeout: (fn: () => void) => { fn(); return 0; },
+    };
+    fakeWindow.window = fakeWindow;
+
+    vm.runInContext(mainScript, vm.createContext(fakeWindow));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Initial render used strict securityLevel, htmlLabels: false, and dark theme
+    expect(initCalls[0]).toMatchObject({
+      startOnLoad: false,
+      securityLevel: "strict",
+      theme: "dark",
+      suppressErrorRendering: true,
+      flowchart: { htmlLabels: false },
+    });
+    expect(mmdCount.textContent).toBe("2");
+    // Auto-switched center canvas to mermaid because there are 0 ER entities and 2 Mermaid blocks, showing ONLY 1 selected diagram at a time
+    expect(erViewport.hidden).toBe(true);
+    expect(mmdCanvas.hidden).toBe(false);
+    expect(mmdCanvas.innerHTML).toContain('data-cm-mermaid-center-idx="0"');
+    expect(mmdCanvas.innerHTML).not.toContain('data-cm-mermaid-center-idx="1"');
+    expect(mmdCanvas.innerHTML).toContain('data-atlas-mermaid-select="0"');
+    expect(mmdCanvas.innerHTML).toContain('data-atlas-mermaid-select="1"');
+
+    // Clicking "中央で表示" on the 2nd Mermaid block shows ONLY block #1 in the center canvas
+    fakeDocument.dispatchEvent({ type: "click", target: badFig.canvasBtn });
+    expect(mmdCanvas.innerHTML).toContain('data-cm-mermaid-center-idx="1"');
+    expect(mmdCanvas.innerHTML).not.toContain('data-cm-mermaid-center-idx="0"');
+    expect(mmdCanvas.innerHTML).toContain("broken-diagram-syntax");
+    expect(mmdCanvas.innerHTML).not.toContain("注文を作成する");
+
+    // Clicking "中央で表示" on the 1st Mermaid block switches back to ONLY block #0
+    fakeDocument.dispatchEvent({ type: "click", target: okFig.canvasBtn });
+    expect(mmdCanvas.innerHTML).toContain('data-cm-mermaid-center-idx="0"');
+    expect(mmdCanvas.innerHTML).not.toContain('data-cm-mermaid-center-idx="1"');
+
+    // Valid block rendered SVG & hid source; broken block showed error & kept source visible without breaking valid block
+    expect(okFig.renderBox.hidden).toBe(false);
+    expect(okFig.renderBox.innerHTML).toContain("<svg data-rendered=");
+    expect(okFig.sourcePre.hidden).toBe(true);
+    expect(okFig.expandBtn.hidden).toBe(false);
+    expect(badFig.renderBox.hidden).toBe(true);
+    expect(badFig.sourcePre.hidden).toBe(false);
+    expect(badFig.errorBox.hidden).toBe(false);
+    expect(badFig.errorBox.textContent).toContain("Mermaid 構文エラー: Parse error on line 1");
+
+    // Source toggle shows/hides raw Mermaid source
+    fakeDocument.dispatchEvent({ type: "click", target: okFig.sourceBtn });
+    expect(okFig.sourcePre.hidden).toBe(false);
+    expect(okFig.sourceBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Expand modal opens with SVG and closes on close button
+    fakeDocument.dispatchEvent({ type: "click", target: okFig.expandBtn });
+    expect(mmdModal.hidden).toBe(false);
+    expect(mmdModalBody.innerHTML).toContain("<svg data-rendered=");
+    fakeDocument.dispatchEvent({ type: "click", target: mmdCloseBtn });
+    expect(mmdModal.hidden).toBe(true);
+
+    // Theme toggle to Light re-initializes Mermaid with theme: "default" and re-renders
+    const prevRenderCount = renderCalls.length;
+    themeListeners.forEach((fn) => fn());
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(initCalls.at(-1)).toMatchObject({ theme: "default", securityLevel: "strict" });
+    expect(renderCalls.length).toBeGreaterThan(prevRenderCount);
+
+    // Switching canvas kind back to ER restores ER viewport
+    fakeDocument.dispatchEvent({ type: "click", target: canvasBtnEr });
+    expect(erViewport.hidden).toBe(false);
+    expect(mmdCanvas.hidden).toBe(true);
+
+    // Mermaid template insertion button appends a fenced mermaid flowchart block
+    fakeDocument.dispatchEvent({ type: "click", target: insertMermaidBtn });
+    expect(bodyTextarea.value).toContain("```mermaid");
+    expect(bodyTextarea.value).toContain("flowchart LR");
   });
 });

@@ -218,22 +218,43 @@ describe("GitDocumentRepository & multi-project WorkspaceRegistry", () => {
     servers.push(viewer);
     const { url, port } = await viewer.listen(0);
 
-    // 1. /api/projects exposes both projects
+    // 1. /api/projects exposes both projects with canonical paths
     const projRes = await fetch(new URL("/api/projects", url));
     expect(projRes.status).toBe(200);
-    const projJson = (await projRes.json()) as { defaultProjectId: string; projects: Array<{ id: string; syncable: boolean }> };
+    const projJson = (await projRes.json()) as {
+      defaultProjectId: string;
+      projects: Array<{ id: string; syncable: boolean; path: string }>;
+    };
     expect(projJson.defaultProjectId).toBe("local-app");
     expect(projJson.projects.map((p) => p.id)).toEqual(["local-app", "git-specs"]);
+    expect(projJson.projects.map((p) => p.path)).toEqual(["/projects/local-app", "/projects/git-specs"]);
     expect(projJson.projects[1]?.syncable).toBe(true);
 
-    // 2. HTML page renders project selector and sync button when viewing git-specs
-    const gitPageHtml = await (await fetch(new URL("/?project=git-specs", url))).text();
-    expect(gitPageHtml).toContain("data-atlas-project-select");
+    // 2. Multi-project root `/` renders Project Hub with real <a href="/projects/..."> links
+    const hubRes = await fetch(url);
+    expect(hubRes.status).toBe(200);
+    const hubHtml = await hubRes.text();
+    expect(hubHtml).toContain("data-atlas-hub");
+    expect(hubHtml).toContain('href="/projects/local-app"');
+    expect(hubHtml).toContain('href="/projects/git-specs"');
+
+    // Legacy /?project=git-specs redirects cleanly to /projects/git-specs
+    const legacyRedirect = await fetch(new URL("/?project=git-specs", url), { redirect: "manual" });
+    expect(legacyRedirect.status).toBe(302);
+    expect(legacyRedirect.headers.get("location")).toBe("/projects/git-specs");
+
+    // 3. Project page /projects/git-specs renders link-based project switcher, sync button, and zero cross-project leakage
+    const gitPageRes = await fetch(new URL("/projects/git-specs", url));
+    expect(gitPageRes.status).toBe(200);
+    const gitPageHtml = await gitPageRes.text();
+    expect(gitPageHtml).toContain("data-atlas-project-menu");
+    expect(gitPageHtml).toContain('href="/projects/local-app"');
+    expect(gitPageHtml).toContain('href="/projects/git-specs/docs/remote-order"');
     expect(gitPageHtml).toContain("data-atlas-sync-project");
     expect(gitPageHtml).toContain("Remote Order Spec");
     expect(gitPageHtml).not.toContain("Local App Guide");
 
-    // 3. Remote commit + POST /api/projects/git-specs/sync pulls the new doc
+    // 4. Remote commit + POST /api/projects/git-specs/sync pulls the new doc
     commitDoc(
       "remote-payment.md",
       [
@@ -259,11 +280,11 @@ describe("GitDocumentRepository & multi-project WorkspaceRegistry", () => {
     expect(syncData.updated).toBe(true);
     expect(syncData.projectId).toBe("git-specs");
 
-    const gitDocs = (await (await fetch(new URL("/api/documents?project=git-specs", url))).json()) as { total: number };
+    const gitDocs = (await (await fetch(new URL("/api/projects/git-specs/documents", url))).json()) as { total: number };
     expect(gitDocs.total).toBe(2);
 
-    // 4. POST /api/documents?project=local-app stays isolated to local-app
-    const postRes = await fetch(new URL("/api/documents?project=local-app", url), {
+    // 5. POST /api/projects/local-app/documents stays isolated to local-app (and legacy ?project= also works)
+    const postRes = await fetch(new URL("/api/projects/local-app/documents", url), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ id: "local-only", title: "Local Only", category: "note", body: "Only local" }),
@@ -272,7 +293,7 @@ describe("GitDocumentRepository & multi-project WorkspaceRegistry", () => {
     const gitDocsAfter = (await (await fetch(new URL("/api/documents?project=git-specs", url))).json()) as { total: number };
     expect(gitDocsAfter.total).toBe(2);
 
-    // 5. MCP multi-project tools + deep link including ?project=git-specs
+    // 6. MCP multi-project tools + canonical path-scoped deep link
     const mcpServer = createMcpServer(registry, { ensureViewer: async () => ({ url, port }) });
     const client = new Client({ name: "multi-project-test", version: "1.0.0" });
     const [ct, st] = InMemoryTransport.createLinkedPair();
@@ -296,7 +317,7 @@ describe("GitDocumentRepository & multi-project WorkspaceRegistry", () => {
       )[0]!.text,
     );
     expect(atlasRes.project.id).toBe("git-specs");
-    expect(atlasRes.viewer.path).toBe("/?project=git-specs&doc=remote-order&entity=RemoteOrder");
-    expect(atlasRes.viewer.fullUrl).toBe(`${url}?project=git-specs&doc=remote-order&entity=RemoteOrder`);
+    expect(atlasRes.viewer.path).toBe("/projects/git-specs/docs/remote-order?entity=RemoteOrder");
+    expect(atlasRes.viewer.fullUrl).toBe(`${url}projects/git-specs/docs/remote-order?entity=RemoteOrder`);
   });
 });

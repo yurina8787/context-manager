@@ -105,14 +105,19 @@ describe("Remote shared Web server auth & RemoteHttpDocumentRepository", () => {
     expect(healthRes.status).toBe(200);
     expect(await healthRes.json()).toEqual({ status: "ok", authRequired: true });
 
-    // 2. Unauthenticated API returns 401 and HTML returns login page
-    const unauthApi = await fetch(new URL("/api/documents?project=shared-shop", url));
+    // 2. Unauthenticated API returns 401 JSON; unauthenticated HTML routes (both / and /projects/:id/docs/:docId) return login page
+    const unauthApi = await fetch(new URL("/api/projects/shared-shop/documents", url));
     expect(unauthApi.status).toBe(401);
     expect(unauthApi.headers.get("www-authenticate")).toContain("Bearer");
 
     const unauthPage = await fetch(url);
     expect(unauthPage.status).toBe(401);
     expect(await unauthPage.text()).toContain("data-auth-form");
+
+    const unauthProjectDoc = await fetch(new URL("/projects/shared-shop/docs/remote-cart", url));
+    expect(unauthProjectDoc.status).toBe(401);
+    expect(unauthProjectDoc.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(await unauthProjectDoc.text()).toContain("data-auth-form");
 
     // 3. Browser cookie login flow
     const badLogin = await fetch(new URL("/api/auth/login", url), {
@@ -132,11 +137,19 @@ describe("Remote shared Web server auth & RemoteHttpDocumentRepository", () => {
     expect(cookieHeader).toContain("cm_session=");
     expect(cookieHeader).toContain("HttpOnly");
 
-    const authedPage = await fetch(new URL("/?project=shared-shop", url), {
-      headers: { cookie: (cookieHeader ?? "").split(";")[0] ?? "" },
+    const sessionCookie = (cookieHeader ?? "").split(";")[0] ?? "";
+    const authedProjectPage = await fetch(new URL("/projects/shared-shop/docs/remote-cart", url), {
+      headers: { cookie: sessionCookie },
     });
-    expect(authedPage.status).toBe(200);
-    expect(await authedPage.text()).toContain("Shared Cart Spec");
+    expect(authedProjectPage.status).toBe(200);
+    expect(await authedProjectPage.text()).toContain("Shared Cart Spec");
+
+    const legacyRedirect = await fetch(new URL("/?project=shared-shop", url), {
+      headers: { cookie: sessionCookie },
+      redirect: "manual",
+    });
+    expect(legacyRedirect.status).toBe(302);
+    expect(legacyRedirect.headers.get("location")).toBe("/projects/shared-shop");
 
     // 4. RemoteHttpDocumentRepository with wrong token fails cleanly
     const badRepo = new RemoteHttpDocumentRepository({
@@ -237,6 +250,6 @@ describe("Remote shared Web server auth & RemoteHttpDocumentRepository", () => {
       )[0]!.text,
     );
     expect(atlasJson.project.kind).toBe("remote");
-    expect(atlasJson.remoteWebUrl).toBe(`${url}?project=shared-shop&doc=remote-cart&entity=Cart`);
+    expect(atlasJson.remoteWebUrl).toBe(`${url}projects/shared-shop/docs/remote-cart?entity=Cart`);
   });
 });

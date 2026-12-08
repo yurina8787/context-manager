@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { projectBasePath, viewerAtlasPath } from "../../app/atlas-routes.js";
 import type { ContextAtlasSnapshot, ContextService } from "../../app/context-service.js";
 import {
   type ProjectEntry,
@@ -229,29 +230,25 @@ function formatAtlasResponse(
   viewerEndpoint?: ViewerEndpoint,
   viewerError?: string,
 ) {
-  const includeProjectParam = registry.isMultiProject || activeProject.id !== "default";
-  const viewerPathFor = (docId?: string, entity?: string): string => {
-    const params = new URLSearchParams();
-    if (includeProjectParam) {
-      params.set("project", activeProject.id);
-    }
-    if (docId !== undefined) {
-      params.set("doc", docId);
-    }
-    if (entity !== undefined) {
-      params.set("entity", entity);
-    }
-    const qs = params.toString();
-    return qs === "" ? "/" : `/?${qs}`;
-  };
+  const viewerPathFor = (docId?: string, entity?: string): string =>
+    viewerAtlasPath({
+      projectId: activeProject.id,
+      ...(docId !== undefined ? { docId } : {}),
+      ...(entity !== undefined ? { entity } : {}),
+    });
   const remoteWebUrlFor = (docId?: string, entity?: string): string | undefined => {
     if (activeProject.remoteBaseUrl === undefined) {
       return undefined;
     }
-    const params = new URLSearchParams();
     if (activeProject.remoteProjectId !== undefined) {
-      params.set("project", activeProject.remoteProjectId);
+      const targetPath = viewerAtlasPath({
+        projectId: activeProject.remoteProjectId,
+        ...(docId !== undefined ? { docId } : {}),
+        ...(entity !== undefined ? { entity } : {}),
+      });
+      return new URL(targetPath, activeProject.remoteBaseUrl).href;
     }
+    const params = new URLSearchParams();
     if (docId !== undefined) {
       params.set("doc", docId);
     }
@@ -293,8 +290,8 @@ function formatAtlasResponse(
 
   return {
     title: snapshot.title,
-    project: projectSummary,
-    projects: registry.listProjects(),
+    project: { ...projectSummary, path: projectBasePath(activeProject.id) },
+    projects: registry.listProjects().map((proj) => ({ ...proj, path: projectBasePath(proj.id) })),
     selectedId: snapshot.selectedId,
     selectedEntity: snapshot.selectedEntity,
     selectedViewerPath,

@@ -333,6 +333,32 @@ describe("renderT3DocumentsHtml", () => {
     expect(emptyWithWarnings).toContain("No documents to show.");
   });
 
+  it("renders Mermaid blocks safely as styled source cards well under T3_HTML_MAX_LENGTH without CDN links", () => {
+    const mermaidDoc = makeDocument({
+      id: "usecase-spec",
+      title: "ユースケース仕様",
+      category: "spec",
+      body: [
+        "```mermaid",
+        "flowchart LR",
+        "  User((利用者)) --> UC1([注文を作成する])",
+        "```",
+        "",
+        "```mermaid",
+        "sequenceDiagram",
+        "  ユーザー->>API: 送信",
+        "```",
+      ].join("\n"),
+    });
+    const rendered = renderT3DocumentsHtml({ title: "Mermaid Docs", documents: [mermaidDoc], warnings: [] });
+
+    expect(rendered.length).toBeLessThan(512_000);
+    expect(rendered).toContain("data-cm-mermaid");
+    expect(rendered).toContain("Mermaid · Flowchart");
+    expect(rendered).toContain("Mermaid · Sequence");
+    expect(rendered).not.toMatch(/https?:\/\/.*mermaid/i);
+  });
+
   it("binds controller listeners idempotently across multiple fragment mounts and preserves state on cm:refresh", () => {
     const fragmentA = renderT3DocumentsFragment({
       title: "First mount",

@@ -482,6 +482,11 @@ const T3_DOCUMENTS_CSS = `
 .cm-body td code { white-space: nowrap; }
 .cm-body th { background: var(--secondary); color: var(--secondary-foreground); font-weight: 600; }
 .cm-body input[type="checkbox"] { margin: 0 0.35em 0 0; vertical-align: middle; }
+.cm-body .cm-mermaid { margin: 0 0 1em; border: 1px solid var(--border); border-radius: 8px; background: var(--card); overflow: hidden; }
+.cm-body .cm-mermaid-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--secondary); font-size: 11.5px; }
+.cm-body .cm-mermaid-badge { font-family: var(--font-mono); font-weight: 700; color: var(--secondary-foreground); }
+.cm-body .cm-mermaid-bar::after { content: "Live Preview で SVG 表示"; font-size: 11px; color: var(--muted-foreground); }
+.cm-body .cm-mermaid-source { margin: 0; border: 0; border-radius: 0; }
 @media (max-width: 559px) {
   .cm-layout { grid-template-columns: minmax(0, 1fr); }
   .cm-list ul { max-height: 16rem; overflow-y: auto; }
