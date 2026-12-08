@@ -84,7 +84,7 @@ function check() {
   const violations = [];
   const graph = new Map();
   let edges = 0;
-  const rel = (file) => path.relative(process.cwd(), file);
+  const rel = (file) => path.relative(process.cwd(), file).replaceAll(path.sep, "/");
 
   for (const file of files) {
     const { layer, adapter } = layerOf(file);

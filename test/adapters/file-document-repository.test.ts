@@ -55,17 +55,24 @@ describe("FileDocumentRepository", () => {
     const { root, repository } = setup();
     const original = makeDocument({ id: "stable", title: "Original" });
     await repository.save(original);
-    const before = readFileSync(path.join(root, "stable.md"), "utf8");
+    const filePath = path.join(root, "stable.md");
+    const before = readFileSync(filePath, "utf8");
 
-    chmodSync(root, 0o555);
+    // On POSIX, chmod(dir, 0o555) blocks temp file creation and rename.
+    // On Windows, directory chmod is ignored by NTFS, whereas chmod(file, 0o444) sets the read-only attribute and makes rename fail with EPERM.
+    const lockTarget = process.platform === "win32" ? filePath : root;
+    const lockMode = process.platform === "win32" ? 0o444 : 0o555;
+    const unlockMode = process.platform === "win32" ? 0o644 : 0o755;
+
+    chmodSync(lockTarget, lockMode);
     try {
       const result = await repository.save({ ...original, title: "Replacement" });
 
       expect(result).toMatchObject({ ok: false, error: { kind: "io_error" } });
     } finally {
-      chmodSync(root, 0o755);
+      chmodSync(lockTarget, unlockMode);
     }
-    expect(readFileSync(path.join(root, "stable.md"), "utf8")).toBe(before);
+    expect(readFileSync(filePath, "utf8")).toBe(before);
     expect(readdirSync(root)).toEqual(["stable.md"]);
   });
 

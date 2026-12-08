@@ -71,8 +71,24 @@ function removeIfExists(targetPath) {
   rmSync(targetPath, { recursive: true, force: true });
 }
 
+function planDirectoryLink(targetAbsPath, linkPath, { preferRelative, isWindows }) {
+  if (isWindows) {
+    // Windows directory junctions require an absolute target and work without Administrator / Developer Mode.
+    return {
+      action: `junction ${linkPath} -> ${targetAbsPath}`,
+      create: () => symlinkSync(targetAbsPath, linkPath, "junction"),
+    };
+  }
+  const linkTarget = preferRelative ? path.relative(path.dirname(linkPath), targetAbsPath) : targetAbsPath;
+  return {
+    action: `link ${linkPath} -> ${linkTarget}`,
+    create: () => symlinkSync(linkTarget, linkPath),
+  };
+}
+
 function main() {
   const { copy, dryRun, homeDir } = parseCliArgs(process.argv.slice(2));
+  const isWindows = process.platform === "win32";
   const skills = listBundledSkills();
   const canonicalRoot = path.join(homeDir, ".agents", "skills");
   const linkTargets = detectLinkTargets(homeDir);
@@ -92,20 +108,21 @@ function main() {
         cpSync(source, canonical, { recursive: true });
       }
     } else {
-      actions.push(`link ${canonical} -> ${source}`);
+      const link = planDirectoryLink(source, canonical, { preferRelative: false, isWindows });
+      actions.push(link.action);
       if (!dryRun) {
         removeIfExists(canonical);
-        symlinkSync(source, canonical);
+        link.create();
       }
     }
 
     for (const target of linkTargets) {
       const linkPath = path.join(target.dir, skill);
-      const linkTarget = target.relative ? path.relative(target.dir, canonical) : canonical;
-      actions.push(`link ${linkPath} -> ${linkTarget}`);
+      const link = planDirectoryLink(canonical, linkPath, { preferRelative: target.relative, isWindows });
+      actions.push(link.action);
       if (!dryRun) {
         removeIfExists(linkPath);
-        symlinkSync(linkTarget, linkPath);
+        link.create();
       }
     }
   }

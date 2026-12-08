@@ -43,7 +43,7 @@ npm run check
 npm run install:skills
 ```
 
-`npm run install:skills` は [skills/context-atlas/SKILL.md](skills/context-atlas/SKILL.md) と [skills/install-context-atlas/SKILL.md](skills/install-context-atlas/SKILL.md) を `~/.agents/skills/` および検出された `~/.claude/skills`・`~/.codex/skills`・T3 Antigravity のスキルディレクトリへリンクします（コピーしたい場合は `-- --copy`、事前確認は `-- --dry-run`）。
+`npm run install:skills` は [skills/context-atlas/SKILL.md](skills/context-atlas/SKILL.md) と [skills/install-context-atlas/SKILL.md](skills/install-context-atlas/SKILL.md) を `~/.agents/skills/` および検出された `~/.claude/skills`・`~/.codex/skills`・T3 Antigravity のスキルディレクトリへリンクします（Linux/macOS ではシンボリックリンク、Windows では管理者権限不要のディレクトリジャンクションを自動作成。コピーしたい場合は `-- --copy`、事前確認は `-- --dry-run`）。
 
 同梱のサンプル文書（`docs/context`）に対する CLI 実行例:
 

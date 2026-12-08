@@ -7,7 +7,7 @@ import { makeTempDir } from "../support/temp-dir.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const CLI_ENTRY = path.join(REPO_ROOT, "src/adapters/cli/main.ts");
-const TSX_BIN = path.join(REPO_ROOT, "node_modules/.bin/tsx");
+const TSX_CLI = path.join(REPO_ROOT, "node_modules/tsx/dist/cli.mjs");
 
 interface CliResult {
   readonly code: number;
@@ -18,8 +18,8 @@ interface CliResult {
 function runCli(args: readonly string[], options?: { readonly stdin?: string; readonly env?: NodeJS.ProcessEnv }): Promise<CliResult> {
   return new Promise((resolve, reject) => {
     const child = execFile(
-      TSX_BIN,
-      [CLI_ENTRY, ...args],
+      process.execPath,
+      [TSX_CLI, CLI_ENTRY, ...args],
       { cwd: REPO_ROOT, env: { ...process.env, ...options?.env }, maxBuffer: 4 * 1024 * 1024 },
       (error, stdout, stderr) => {
         if (error !== null && typeof error.code !== "number") {
@@ -146,7 +146,7 @@ describe("CLI adapter", () => {
 
   it("starts the local viewer on an ephemeral port and shuts down cleanly on SIGTERM", async () => {
     const docsDir = makeTempDir("cm-cli-");
-    const child = spawn(TSX_BIN, [CLI_ENTRY, "serve", "--dir", docsDir, "--port", "0"], {
+    const child = spawn(process.execPath, [TSX_CLI, CLI_ENTRY, "serve", "--dir", docsDir, "--port", "0"], {
       cwd: REPO_ROOT,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -167,6 +167,10 @@ describe("CLI adapter", () => {
         child.stderr.on("data", (chunk: Buffer) => {
           errors += chunk.toString("utf8");
         });
+        child.once("error", (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
         child.once("exit", (code) => {
           clearTimeout(timer);
           reject(new Error(`Viewer exited early with code ${code}: ${errors}`));
@@ -177,11 +181,16 @@ describe("CLI adapter", () => {
       expect(health.status).toBe(200);
       expect(await health.json()).toMatchObject({ status: "ok" });
 
-      const exitCode = await new Promise<number | null>((resolve) => {
-        child.once("exit", resolve);
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        child.once("exit", (code, signal) => resolve({ code, signal }));
         child.kill("SIGTERM");
       });
-      expect(exitCode).toBe(0);
+      if (process.platform === "win32") {
+        // On Windows, child.kill("SIGTERM") terminates the process via TerminateProcess rather than delivering a POSIX signal.
+        expect(exit.signal === "SIGTERM" || exit.code === 0).toBe(true);
+      } else {
+        expect(exit.code).toBe(0);
+      }
     } finally {
       if (child.exitCode === null) {
         child.kill("SIGKILL");
