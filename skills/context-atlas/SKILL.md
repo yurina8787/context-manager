@@ -62,5 +62,5 @@ Use `context_upsert_document` (one file per document in `./docs/context/<id>.md`
 Run the `install-context-atlas` skill or register via `t3_mcp_server_update` (never edit `settings.json` directly):
 
 - `name`: `"context-manager"`
-- `command`: absolute path to Node >=24 (from `which node`)
+- `command`: absolute path to Node >=24 (from `which node` on Linux/macOS, or `(Get-Command node).Source` on Windows)
 - `args`: `["<repo>/dist/adapters/cli/main.js", "mcp"]`
