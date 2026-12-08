@@ -1,4 +1,5 @@
 import type { AtlasDocumentItem, ContextAtlasSnapshot } from "../../app/context-service.js";
+import type { ProjectSummary } from "../../app/workspace-registry.js";
 import { escapeHtml, serializeJsonForScript } from "../../domain/html.js";
 import {
   type AtlasDiagnostic,
@@ -24,6 +25,8 @@ export interface ViewerPageInput {
   readonly error?: DomainError;
   readonly initialMode?: AtlasViewMode;
   readonly initialTab?: AtlasDetailTab;
+  readonly projects?: readonly ProjectSummary[];
+  readonly activeProject?: ProjectSummary;
 }
 
 const INDEX_GROUPS: ReadonlyArray<{
@@ -66,11 +69,15 @@ export function renderViewerPage(input: ViewerPageInput): string {
     .filter((part) => part !== "")
     .join("\n");
 
+  const projects = input.projects ?? [];
+  const activeProject = input.activeProject ?? projects[0];
   const payload = {
     title: input.title,
     docsDir: input.docsDir,
     initialMode: mode,
     initialTab: tab,
+    projects,
+    activeProjectId: activeProject?.id ?? null,
     snapshot: snapshot ?? emptySnapshot(input.title, warnings),
   };
 
@@ -90,7 +97,7 @@ export function renderViewerPage(input: ViewerPageInput): string {
     "</head>",
     "<body>",
     `<div class="atlas-app" data-cm-root data-atlas-root data-atlas-mode="${mode}">`,
-    renderTopBar(input.title, input.docsDir, payload.snapshot.documents.length),
+    renderTopBar(input.title, input.docsDir, payload.snapshot.documents.length, projects, activeProject),
     `<div data-viewer-alert>${alerts}</div>`,
     '<div class="atlas-workspace">',
     '<div class="atlas-drawer-backdrop" data-atlas-close-drawer hidden></div>',
@@ -152,26 +159,51 @@ function resolveActiveEntity(
   return snapshot.atlas.entities[0];
 }
 
-function renderTopBar(title: string, docsDir: string, docCount: number): string {
+function renderTopBar(
+  title: string,
+  docsDir: string,
+  docCount: number,
+  projects: readonly ProjectSummary[],
+  activeProject: ProjectSummary | undefined,
+): string {
+  const showProjectSelect = projects.length > 1 || activeProject?.syncable === true;
+  const projectOptions = projects
+    .map((proj) => {
+      const selected = proj.id === activeProject?.id ? " selected" : "";
+      const prefix = proj.kind === "git" ? "[Git] " : "";
+      return `<option value="${escapeHtml(proj.id)}"${selected}>${escapeHtml(`${prefix}${proj.name}`)}</option>`;
+    })
+    .join("");
+  const projectSwitcher = showProjectSelect
+    ? `<select class="atlas-project-select" aria-label="プロジェクト切替" data-atlas-project-select>${projectOptions}</select>`
+    : "";
+  const syncButton = showProjectSelect
+    ? `<button type="button" class="atlas-btn atlas-sync-btn" data-atlas-sync-project${activeProject?.syncable === true ? "" : " hidden"} title="リモートGitリポジトリから最新を取得">同期</button>`
+    : "";
+
   return [
     '<header class="atlas-topbar">',
     '<div class="atlas-brand">',
     `<button type="button" class="atlas-btn atlas-drawer-toggle" data-atlas-toggle-drawer aria-expanded="false" aria-label="索引を開く">索引 (${docCount})</button>`,
     '<span class="atlas-logo" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4M17.5 10v4M6.5 10v7.5h7.5"/></svg></span>',
     `<strong class="atlas-brand-title">${escapeHtml(title)}</strong>`,
-    `<span class="atlas-dir" title="${escapeHtml(docsDir)}">${escapeHtml(docsDir)}</span>`,
+    projectSwitcher,
+    `<span class="atlas-dir" data-atlas-location title="${escapeHtml(docsDir)}">${escapeHtml(docsDir)}</span>`,
     "</div>",
     '<div class="atlas-search-wrap">',
     '<input class="atlas-search" type="search" placeholder="仕様、skill、決定、ER要素を検索" aria-label="仕様、skill、決定、ER要素を検索" autocomplete="off" data-cm-search>',
     "</div>",
     '<div class="atlas-topbar-actions">',
+    syncButton,
     '<button type="button" class="atlas-btn atlas-btn-primary" data-atlas-open-modal>+ 仕様を追加</button>',
     '<button type="button" class="atlas-btn atlas-refresh-btn" data-atlas-refresh aria-label="再読み込み">更新</button>',
     '<button type="button" class="atlas-btn" data-viewer-theme aria-label="テーマ切替">Light</button>',
     '<span class="atlas-live" data-viewer-live data-state="off">接続中…</span>',
     "</div>",
     "</header>",
-  ].join("\n");
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
 }
 
 function renderLeftPane(snapshot: ContextAtlasSnapshot, activeDoc: AtlasDocumentItem | undefined): string {
@@ -772,6 +804,8 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .atlas-app { display: flex; flex-direction: column; height: 100vh; min-height: 560px; overflow: hidden; }
 .atlas-topbar { display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: var(--pane); border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .atlas-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.atlas-project-select { font: inherit; font-size: 12.5px; font-weight: 600; color: var(--fg); background: var(--card); border: 1px solid var(--border-strong); border-radius: 7px; padding: 4px 8px; max-width: 210px; min-width: 0; }
+.atlas-project-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .atlas-logo { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); flex-shrink: 0; }
 .atlas-brand-title { font-size: 14px; font-weight: 700; white-space: nowrap; }
 .atlas-dir { font-family: var(--font-mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
@@ -1001,6 +1035,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
   .atlas-app { height: 100vh; min-height: 480px; overflow: hidden; }
   .atlas-topbar { flex-wrap: wrap; gap: 6px 8px; padding: 8px 10px; }
   .atlas-brand { gap: 6px; margin-right: auto; }
+  .atlas-project-select { max-width: 145px; font-size: 12px; padding: 3px 6px; }
   .atlas-dir, .atlas-refresh-btn { display: none; }
   .atlas-drawer-toggle { display: inline-flex; align-items: center; padding: 4px 8px; font-size: 12px; }
   .atlas-search-wrap { order: 3; flex: 1 0 100%; max-width: none; margin: 0; }
@@ -1080,8 +1115,12 @@ const ATLAS_SCRIPT = `
   const validMode = (m) => (m === "context" || m === "logical" || m === "physical" ? m : null);
   const validTab = (t) => (t === "er" || t === "spec" || t === "backlinks" || t === "diagnostics" ? t : null);
 
+  const projects = Array.isArray(initialPayload.projects) ? initialPayload.projects : [];
+  const getProject = (id) => projects.find((p) => p.id === id) || null;
+
   let snapshot = initialPayload.snapshot;
   const state = {
+    projectId: params.get("project") || initialPayload.activeProjectId || (projects[0] ? projects[0].id : null),
     q: "",
     scope: "all",
     category: "",
@@ -1097,6 +1136,25 @@ const ATLAS_SCRIPT = `
     drawerOpen: false,
     fitZoom: typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth <= 1040 : false,
     zoomScale: 1,
+  };
+
+  const usesProjectParam = () => projects.length > 1 || (state.projectId !== null && state.projectId !== "default");
+  const apiUrl = (basePath) => {
+    if (!usesProjectParam() || !state.projectId) return basePath;
+    const sep = basePath.includes("?") ? "&" : "?";
+    return basePath + sep + "project=" + encodeURIComponent(state.projectId);
+  };
+  const syncProjectControls = () => {
+    const proj = getProject(state.projectId);
+    const selectEl = document.querySelector("[data-atlas-project-select]");
+    if (selectEl && state.projectId) selectEl.value = state.projectId;
+    const syncBtn = document.querySelector("[data-atlas-sync-project]");
+    if (syncBtn) syncBtn.hidden = !(proj && proj.syncable);
+    const locEl = document.querySelector("[data-atlas-location]");
+    if (locEl && proj) {
+      locEl.textContent = proj.location;
+      locEl.setAttribute("title", proj.location);
+    }
   };
 
   const getDocItem = (id) => snapshot.documents.find((item) => item.document.id === id) || null;
@@ -1117,6 +1175,8 @@ const ATLAS_SCRIPT = `
   const syncUrl = () => {
     try {
       const url = new URL(location.href);
+      if (usesProjectParam() && state.projectId) url.searchParams.set("project", state.projectId);
+      else url.searchParams.delete("project");
       if (state.selectedDocId) url.searchParams.set("doc", state.selectedDocId);
       else url.searchParams.delete("doc");
       if (state.selectedEntity) url.searchParams.set("entity", state.selectedEntity);
@@ -1725,7 +1785,7 @@ const ATLAS_SCRIPT = `
     if (refreshing) { pendingRefresh = true; return; }
     refreshing = true;
     try {
-      const response = await fetch("/api/atlas", { cache: "no-store", headers: { accept: "application/json" } });
+      const response = await fetch(apiUrl("/api/atlas"), { cache: "no-store", headers: { accept: "application/json" } });
       if (!response.ok) throw new Error("HTTP " + response.status);
       snapshot = await response.json();
       if (selectAfterId) {
@@ -1735,6 +1795,7 @@ const ATLAS_SCRIPT = `
         state.pinned = true;
       }
       ensureValidSelection();
+      syncProjectControls();
       const alertBox = document.querySelector("[data-viewer-alert]");
       if (alertBox) {
         const warnings = snapshot.warnings || [];
@@ -1846,6 +1907,21 @@ const ATLAS_SCRIPT = `
     if (target && typeof target.matches === "function" && target.matches('[data-cm-filter="category"]')) {
       state.category = target.value || "";
       applyLeftPane();
+      return;
+    }
+    if (target && typeof target.matches === "function" && target.matches("[data-atlas-project-select]")) {
+      const nextId = target.value || null;
+      if (nextId && nextId !== state.projectId) {
+        state.projectId = nextId;
+        state.selectedDocId = null;
+        state.selectedEntity = null;
+        state.pinned = false;
+        state.rawMode = false;
+        state.positions.clear();
+        syncProjectControls();
+        syncUrl();
+        refreshAtlas();
+      }
     }
   });
 
@@ -1991,6 +2067,34 @@ const ATLAS_SCRIPT = `
       refreshAtlas();
       return;
     }
+    const syncBtn = closest(event.target, "[data-atlas-sync-project]");
+    if (syncBtn && state.projectId) {
+      const originalText = syncBtn.textContent;
+      syncBtn.disabled = true;
+      syncBtn.textContent = "同期中…";
+      setLive("同期中…", "off");
+      fetch("/api/projects/" + encodeURIComponent(state.projectId) + "/sync", {
+        method: "POST",
+        headers: { accept: "application/json" },
+      })
+        .then(async (res) => {
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const msg = data && data.error ? data.error.message : "同期に失敗しました。";
+            const alertBox = document.querySelector("[data-viewer-alert]");
+            if (alertBox) alertBox.innerHTML = '<div class="viewer-alert" role="alert"><p><strong>sync</strong> ' + esc(msg) + "</p></div>";
+            setLive("同期失敗", "error");
+            return;
+          }
+          await refreshAtlas();
+        })
+        .catch(() => setLive("同期失敗", "error"))
+        .finally(() => {
+          syncBtn.disabled = false;
+          syncBtn.textContent = originalText || "同期";
+        });
+      return;
+    }
     const openAddBtn = closest(event.target, "[data-atlas-open-modal]");
     if (openAddBtn) {
       openModal(null);
@@ -2044,7 +2148,7 @@ const ATLAS_SCRIPT = `
       const expected = getVal("expectedUpdatedAt").trim();
       if (state.modalEditId && expected) bodyPayload.expectedUpdatedAt = expected;
       try {
-        const res = await fetch("/api/documents", {
+        const res = await fetch(apiUrl("/api/documents"), {
           method: "POST",
           headers: { "content-type": "application/json", accept: "application/json" },
           body: JSON.stringify(bodyPayload),
@@ -2099,6 +2203,12 @@ const ATLAS_SCRIPT = `
   });
   events.addEventListener("watcher_error", () => setLive("監視停止", "error"));
   events.addEventListener("error", () => setLive("再接続中…", "off"));
-  events.addEventListener("change", () => refreshAtlas());
+  events.addEventListener("change", (event) => {
+    try {
+      const payload = JSON.parse(event.data || "{}");
+      if (payload.projectId && state.projectId && payload.projectId !== state.projectId) return;
+    } catch {}
+    refreshAtlas();
+  });
 })();
 `.trim();

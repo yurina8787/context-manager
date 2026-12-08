@@ -8,6 +8,7 @@
   - **T3 Preview パネル向けレスポンシブ設計**: 縦長パネル（幅 `<= 1040px`）では、上部に全体表示の ER キャンバス、下部に詳細タブ、左上の `索引` ボタンから開くスライドオーバードロワーへ自動切り替え。横長画面（`> 1040px`）では 3 ペインを並列表示します。
   - **`dynamic-er` キャンバス**: Markdown 内の ```` ```er ```` JSON ブロックから決定論的なレイヤー型 ER 図を自動生成します。双方向リレーション線の分離、`コンテキスト` / `論理` / `物理` 表示切替、`全体` / `100%` ズーム切替、ノードのドラッグ配置に対応。テーブルをホバーすると接続された辺と隣接テーブルだけを強調表示し（図を覆うオーバーレイは出ません）、クリックすると選択状態になって詳細（縦長パネルでは `ER詳細` タブ、横長画面では下部ドック）を表示します。
   - **コンテキスト索引**: `仕様` (`spec`)、`Skills` (`skill`)、`決定` (`decision`)、`設計・ガイド` (`architecture` / `guide` / `reference` / `note`) でグルーピング。全文検索、`すべて` / `ERと接続` スコープ切替、カテゴリ絞り込み、孤立文書・更新状態のステータスバーを備えます。
+  - **複数プロジェクト切替 & リモート Git 同期**: 設定ファイル（`~/.config/context-manager/config.json`）に複数のローカルディレクトリやリモート Git リポジトリを登録しておくと、トップバーのドロップダウンから 1 画面で切り替えられ、Git プロジェクトでは `同期` ボタンで最新仕様をワンクリック取得できます（`autoPush: true` で編集時の自動 commit / push にも対応）。
   - **詳細ペイン**:
     - `ER詳細`: 表示モード連動のフィールド定義表とリレーション一覧。
     - `仕様`: `[!DECIDED]` / `[!NOTE]` / `[!WARNING]` コールアウト、折りたたみ式 `er` JSON ブロック、クリック可能な `[[doc-id]]` Wiki リンク、`Raw`（Markdown 原文切替）、`編集`（編集モーダル）、`解除`（ER 選択解除）。
@@ -26,7 +27,7 @@
 | `src/domain` | `src/domain` のみ | ブランド型、ER・Wiki リンク抽出、`buildContextAtlas`（レイアウト・バックリンク・診断グラフ）、安全な Markdown レンダラ、検索ランキング、T3 HTML レンダラ |
 | `src/contracts` | `zod`, `src/domain` | ID・タグ・検索クエリ・upsert・ビュー／アトラス要求の境界バリデーションスキーマ |
 | `src/app` | `src/domain`, `src/contracts` | 型安全なユースケース `ContextService`（`listDocuments` / `getDocument` / `getDocumentView` / `upsertDocument` / `deleteDocument` / `getAtlas` / `renderT3View`） |
-| `src/adapters` | 内側の層 + Node/SDK | `fs`（1文書1ファイル `<id>.md`・原子リネーム・ID単位ロック・部分破損耐性）、`memory`、`mcp`、`http`（Context Atlas ライブビューア）、`cli` |
+| `src/adapters` | 内側の層 + Node/SDK | `fs`（1文書1ファイル `<id>.md`・原子リネーム・ID単位ロック・部分破損耐性）、`git`（リモート Git 自動 clone・fast-forward pull 同期・任意 autoPush）、`config`（マルチプロジェクト設定・作業ディレクトリ／Git リモート自動判定）、`memory`、`mcp`、`http`（Context Atlas ライブビューア）、`cli` |
 
 ## クイックスタート（初回セットアップ）
 
@@ -51,6 +52,29 @@ node dist/adapters/cli/main.js list
 node dist/adapters/cli/main.js render-html --out /tmp/context-view.html
 node dist/adapters/cli/main.js serve --port 4173
 ```
+
+## 複数プロジェクト・リモート Git リポジトリ設定
+
+ローカルの複数案件や GitHub 等のリモート仕様リポジトリを 1 つの画面で切り替えたい場合、CLI からプロジェクトを登録します（デフォルト保存先: `~/.config/context-manager/config.json`、環境変数 `CONTEXT_MANAGER_CONFIG` または `--config` で変更可能）。
+
+```sh
+# ローカルの仕様ディレクトリを登録
+node dist/adapters/cli/main.js projects add-local \
+  --id my-app --name "My App" --dir /path/to/my-app/docs/context --default
+
+# リモートの Git リポジトリ（GitHub 等）を登録
+node dist/adapters/cli/main.js projects add-git \
+  --id shared-specs --name "Shared Specs" \
+  --repo git@github.com:org/specs.git --branch main --subdir docs/context
+
+# 登録済み一覧の確認 / 手動同期
+node dist/adapters/cli/main.js projects list
+node dist/adapters/cli/main.js projects sync
+```
+
+- Web UI ではトップバーのプルダウンからプロジェクトを切り替えられ（URL: `/?project=shared-specs&doc=...&entity=...`）、Git ソース選択時は `同期` ボタンが表示されます。
+- 開発中に MCP（`context-manager mcp`）を起動すると、現在の作業ディレクトリや `git remote origin` から該当プロジェクトを自動選択し、必要に応じて他プロジェクトも `project` 引数で横断参照できます。
+- `--auto-push` を付けて登録した Git プロジェクトは、UI・CLI・MCP からの保存時に自動で commit & push します。
 
 ## T3 Code での使い方
 
@@ -92,12 +116,14 @@ T3 Code への stdio MCP サーバー登録は `t3_mcp_server_update` で行い�
 
 公開される MCP ツール:
 
-- `context_list_documents` — 検索・フィルタ付き文書一覧
-- `context_get_document` — 文書本文を含む単体取得
-- `context_get_atlas` — ER エンティティ・辺・バックリンク・診断・自動起動ビューア URL を取得
-- `context_upsert_document` — 文書の作成・部分更新（楽観ロック対応）
-- `context_delete_document` — 文書の削除
-- `context_render_t3_view` — T3 の `html_preview` / `html_render` 用自己完結 HTML を生成
+- `context_list_projects` — 登録済みローカル／リモート Git プロジェクト一覧と既定プロジェクトを取得
+- `context_sync_project` — リモート Git プロジェクトを fetch / fast-forward pull で同期
+- `context_list_documents` — 検索・フィルタ付き文書一覧（`project` 指定可）
+- `context_get_document` — 文書本文を含む単体取得（`project` 指定可）
+- `context_get_atlas` — ER エンティティ・辺・バックリンク・診断・自動起動ビューア URL（`?project=...` 付き）を取得
+- `context_upsert_document` — 文書の作成・部分更新（楽観ロック対応、`project` 指定可）
+- `context_delete_document` — 文書の削除（`project` 指定可）
+- `context_render_t3_view` — T3 の `html_preview` / `html_render` 用自己完結 HTML を生成（`project` 指定可）
 
 ## 検証・テスト
 

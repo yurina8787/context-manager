@@ -1,7 +1,14 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import type { ContextAtlasSnapshot, ContextService } from "../../app/context-service.js";
+import {
+  type ProjectEntry,
+  type ProjectSummary,
+  WorkspaceRegistry,
+  singleProjectRegistry,
+} from "../../app/workspace-registry.js";
 import {
   DocumentIdInputSchema,
   DocumentQueryInputSchema,
@@ -12,6 +19,7 @@ import {
   toDocumentQuery,
   toRenderViewRequest,
 } from "../../contracts/schemas.js";
+import { type ProjectId, ProjectIdSchema } from "../../contracts/workspace-schemas.js";
 import type { Result } from "../../domain/types.js";
 
 export const SERVER_NAME = "context-manager";
@@ -28,14 +36,75 @@ export interface McpServerOptions {
 
 const INSTRUCTIONS = [
   "Context documents are Markdown specs, skills, decisions, architecture notes, guides, and references kept for coding agents.",
+  "Use context_list_projects to see configured local and Git-backed projects, and context_sync_project to pull the latest remote Git specs.",
   "Search with context_list_documents, read one with context_get_document, inspect the ER graph/backlinks/diagnostics with context_get_atlas, and save with context_upsert_document",
-  "(omitted fields keep their stored values).",
+  "(all accept an optional `project` id; omitted fields keep their stored values).",
   "To open Context Atlas in the T3 Preview panel without starting a server manually, call context_get_atlas (which auto-starts the local viewer and returns viewer.port and viewer.path) and pass { target: { kind: 'environment-port', port: viewer.port, path: viewer.path } } to preview_open.",
   "For an inline snapshot in chat, call context_render_t3_view and pass its `html` to html_preview, then html_render with its `title`.",
 ].join(" ");
 
-export function createMcpServer(service: ContextService, options: McpServerOptions = {}): McpServer {
+const OptionalProjectField = {
+  project: ProjectIdSchema.optional().describe("Target project id (defaults to the active/auto-detected project)."),
+};
+
+const EmptyInputSchema = z.strictObject({});
+const SyncProjectInputSchema = z.strictObject({ ...OptionalProjectField });
+const ListDocsMcpSchema = DocumentQueryInputSchema.extend(OptionalProjectField);
+const GetDocMcpSchema = DocumentIdInputSchema.extend(OptionalProjectField);
+const UpsertDocMcpSchema = UpsertDocumentInputSchema.extend(OptionalProjectField);
+const DeleteDocMcpSchema = DocumentIdInputSchema.extend(OptionalProjectField);
+const RenderViewMcpSchema = RenderViewInputSchema.extend(OptionalProjectField);
+const GetAtlasMcpSchema = GetAtlasInputSchema.extend(OptionalProjectField);
+
+function asRegistry(serviceOrRegistry: ContextService | WorkspaceRegistry): WorkspaceRegistry {
+  if (serviceOrRegistry instanceof WorkspaceRegistry) {
+    return serviceOrRegistry;
+  }
+  return singleProjectRegistry({
+    id: "default" as ProjectId,
+    name: "default",
+    location: "",
+    service: serviceOrRegistry,
+  });
+}
+
+export function createMcpServer(
+  serviceOrRegistry: ContextService | WorkspaceRegistry,
+  options: McpServerOptions = {},
+): McpServer {
+  const registry = asRegistry(serviceOrRegistry);
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
+
+  server.registerTool(
+    "context_list_projects",
+    {
+      title: "List configured context projects",
+      description:
+        "List all configured local and remote Git context projects, their source locations, whether they support remote sync, and the default/auto-detected project id.",
+      inputSchema: EmptyInputSchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async () =>
+      toToolResult({
+        ok: true,
+        value: {
+          defaultProjectId: registry.defaultProjectId,
+          projects: registry.listProjects(),
+        },
+      }),
+  );
+
+  server.registerTool(
+    "context_sync_project",
+    {
+      title: "Sync a remote Git context project",
+      description:
+        "Fetch and fast-forward pull the latest Markdown specs from a configured Git-backed context project.",
+      inputSchema: SyncProjectInputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ project }) => toToolResult(await registry.syncProject(project)),
+  );
 
   server.registerTool(
     "context_list_documents",
@@ -43,10 +112,14 @@ export function createMcpServer(service: ContextService, options: McpServerOptio
       title: "List context documents",
       description:
         "Search and filter context documents. Returns ranked summaries (without bodies), the total match count, category/status/tag counts, and any warnings for skipped files.",
-      inputSchema: DocumentQueryInputSchema,
+      inputSchema: ListDocsMcpSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (input) => toToolResult(await service.listDocuments(toDocumentQuery(input))),
+    async ({ project, ...input }) => {
+      const resolved = registry.resolve(project);
+      if (!resolved.ok) return toToolResult(resolved);
+      return toToolResult(await resolved.value.service.listDocuments(toDocumentQuery(input)));
+    },
   );
 
   server.registerTool(
@@ -54,10 +127,14 @@ export function createMcpServer(service: ContextService, options: McpServerOptio
     {
       title: "Get a context document",
       description: "Return one document, including its Markdown body.",
-      inputSchema: DocumentIdInputSchema,
+      inputSchema: GetDocMcpSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ id }) => toToolResult(await service.getDocument(id)),
+    async ({ project, id }) => {
+      const resolved = registry.resolve(project);
+      if (!resolved.ok) return toToolResult(resolved);
+      return toToolResult(await resolved.value.service.getDocument(id));
+    },
   );
 
   server.registerTool(
@@ -67,10 +144,14 @@ export function createMcpServer(service: ContextService, options: McpServerOptio
       description:
         "Create a document (title required) or update an existing one. Omitted fields keep their stored values. " +
         "Identical content is a no-op (change: 'unchanged'). Pass expectedUpdatedAt to fail with a conflict if someone else changed it.",
-      inputSchema: UpsertDocumentInputSchema,
+      inputSchema: UpsertDocMcpSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async (input) => toToolResult(await service.upsertDocument(input)),
+    async ({ project, ...input }) => {
+      const resolved = registry.resolve(project);
+      if (!resolved.ok) return toToolResult(resolved);
+      return toToolResult(await resolved.value.service.upsertDocument(input));
+    },
   );
 
   server.registerTool(
@@ -78,10 +159,14 @@ export function createMcpServer(service: ContextService, options: McpServerOptio
     {
       title: "Delete a context document",
       description: "Permanently delete one document.",
-      inputSchema: DocumentIdInputSchema,
+      inputSchema: DeleteDocMcpSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    async ({ id }) => toToolResult(await service.deleteDocument(id)),
+    async ({ project, id }) => {
+      const resolved = registry.resolve(project);
+      if (!resolved.ok) return toToolResult(resolved);
+      return toToolResult(await resolved.value.service.deleteDocument(id));
+    },
   );
 
   server.registerTool(
@@ -91,10 +176,14 @@ export function createMcpServer(service: ContextService, options: McpServerOptio
       description:
         "Render matching documents as one self-contained interactive HTML page (search, filters, document switcher, TOC, and compact ER diagram when ER blocks exist). " +
         "Returns JSON { title, documentCount, selectedId, html, warnings }; pass `html` to T3 html_preview, then html_render with `title`.",
-      inputSchema: RenderViewInputSchema,
+      inputSchema: RenderViewMcpSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (input) => toToolResult(await service.renderT3View(toRenderViewRequest(input))),
+    async ({ project, ...input }) => {
+      const resolved = registry.resolve(project);
+      if (!resolved.ok) return toToolResult(resolved);
+      return toToolResult(await resolved.value.service.renderT3View(toRenderViewRequest(input)));
+    },
   );
 
   server.registerTool(
@@ -104,11 +193,13 @@ export function createMcpServer(service: ContextService, options: McpServerOptio
       description:
         "Inspect the Context Atlas ER entities, relation edges, backlinks, orphan/broken-link diagnostics, and suggested T3 Preview viewer paths. " +
         "When running via `context-manager mcp`, automatically starts the local Context Atlas viewer on a loopback port and returns `viewer: { port, url, path, fullUrl }` ready for T3 `preview_open`.",
-      inputSchema: GetAtlasInputSchema,
+      inputSchema: GetAtlasMcpSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (input) => {
-      const result = await service.getAtlas(toAtlasRequest(input));
+    async ({ project, ...input }) => {
+      const resolved = registry.resolve(project);
+      if (!resolved.ok) return toToolResult(resolved);
+      const result = await resolved.value.service.getAtlas(toAtlasRequest(input));
       if (!result.ok) {
         return toToolResult(result);
       }
@@ -121,25 +212,42 @@ export function createMcpServer(service: ContextService, options: McpServerOptio
           viewerError = error instanceof Error ? error.message : String(error);
         }
       }
-      return toToolResult({ ok: true, value: formatAtlasResponse(result.value, viewer, viewerError) });
+      return toToolResult({
+        ok: true,
+        value: formatAtlasResponse(result.value, resolved.value, registry, viewer, viewerError),
+      });
     },
   );
 
   return server;
 }
 
-function formatAtlasResponse(snapshot: ContextAtlasSnapshot, viewerEndpoint?: ViewerEndpoint, viewerError?: string) {
-  const viewerPathFor = (docId: string, entity?: string): string => {
-    const params = new URLSearchParams({ doc: docId });
+function formatAtlasResponse(
+  snapshot: ContextAtlasSnapshot,
+  activeProject: ProjectEntry,
+  registry: WorkspaceRegistry,
+  viewerEndpoint?: ViewerEndpoint,
+  viewerError?: string,
+) {
+  const includeProjectParam = registry.isMultiProject || activeProject.id !== "default";
+  const viewerPathFor = (docId?: string, entity?: string): string => {
+    const params = new URLSearchParams();
+    if (includeProjectParam) {
+      params.set("project", activeProject.id);
+    }
+    if (docId !== undefined) {
+      params.set("doc", docId);
+    }
     if (entity !== undefined) {
       params.set("entity", entity);
     }
-    return `/?${params.toString()}`;
+    const qs = params.toString();
+    return qs === "" ? "/" : `/?${qs}`;
   };
   const selectedViewerPath =
     snapshot.selectedId !== null
       ? viewerPathFor(snapshot.selectedId, snapshot.selectedEntity ?? undefined)
-      : "/";
+      : viewerPathFor();
   const viewer =
     viewerEndpoint !== undefined
       ? {
@@ -150,8 +258,20 @@ function formatAtlasResponse(snapshot: ContextAtlasSnapshot, viewerEndpoint?: Vi
         }
       : undefined;
 
+  const projectSummary: ProjectSummary = {
+    id: activeProject.id,
+    name: activeProject.name,
+    kind: activeProject.kind,
+    location: activeProject.location,
+    syncable: activeProject.syncable,
+    ...(activeProject.autoPush !== undefined ? { autoPush: activeProject.autoPush } : {}),
+    ...(activeProject.branch !== undefined ? { branch: activeProject.branch } : {}),
+  };
+
   return {
     title: snapshot.title,
+    project: projectSummary,
+    projects: registry.listProjects(),
     selectedId: snapshot.selectedId,
     selectedEntity: snapshot.selectedEntity,
     selectedViewerPath,
@@ -195,8 +315,11 @@ function formatAtlasResponse(snapshot: ContextAtlasSnapshot, viewerEndpoint?: Vi
   };
 }
 
-export async function serveMcpOverStdio(service: ContextService, options: McpServerOptions = {}): Promise<McpServer> {
-  const server = createMcpServer(service, options);
+export async function serveMcpOverStdio(
+  serviceOrRegistry: ContextService | WorkspaceRegistry,
+  options: McpServerOptions = {},
+): Promise<McpServer> {
+  const server = createMcpServer(serviceOrRegistry, options);
   await server.connect(new StdioServerTransport());
   return server;
 }

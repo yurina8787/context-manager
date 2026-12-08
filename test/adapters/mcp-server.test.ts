@@ -40,7 +40,7 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
 }
 
 describe("MCP server", () => {
-  it("advertises the six tools with JSON schemas derived from the contracts", async () => {
+  it("advertises the eight tools with JSON schemas derived from the contracts", async () => {
     const { client } = await connect();
 
     const { tools } = await client.listTools();
@@ -51,7 +51,9 @@ describe("MCP server", () => {
       "context_get_atlas",
       "context_get_document",
       "context_list_documents",
+      "context_list_projects",
       "context_render_t3_view",
+      "context_sync_project",
       "context_upsert_document",
     ]);
     const upsert = byName.context_upsert_document?.inputSchema as unknown as {

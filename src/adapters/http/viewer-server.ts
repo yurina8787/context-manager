@@ -1,9 +1,10 @@
-import { type FSWatcher, watch } from "node:fs";
+import { type FSWatcher, existsSync, watch } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { ContextService } from "../../app/context-service.js";
+import { type ProjectEntry, type WorkspaceRegistry, singleProjectRegistry } from "../../app/workspace-registry.js";
 import {
   LIMIT_MAX,
   parseDocumentId,
@@ -11,6 +12,7 @@ import {
   parseGetAtlasInput,
   parseUpsertDocumentInput,
 } from "../../contracts/schemas.js";
+import { type ProjectId, parseProjectId } from "../../contracts/workspace-schemas.js";
 import { BODY_MAX_LENGTH, type DomainError, type Result } from "../../domain/types.js";
 import { type AtlasDetailTab, type AtlasViewMode, renderViewerPage } from "./viewer-page.js";
 
@@ -19,6 +21,7 @@ const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const CHANGE_DEBOUNCE_MS = 100;
 const HEARTBEAT_MS = 25_000;
 export const MAX_POST_BODY_BYTES = BODY_MAX_LENGTH + 32_768;
+const SYNC_ROUTE = /^\/api\/projects\/([^/]+)\/sync$/;
 
 const PAGE_CSP = [
   "default-src 'none'",
@@ -37,12 +40,17 @@ const STATUS_BY_KIND: Readonly<Record<DomainError["kind"], number>> = {
   io_error: 500,
 };
 
-export interface ViewerServerOptions {
-  readonly service: ContextService;
-  /** Directory watched for changes; created if missing. */
-  readonly docsDir: string;
-  readonly title?: string;
-}
+export type ViewerServerOptions =
+  | {
+      readonly service: ContextService;
+      /** Directory watched for changes; created if missing. */
+      readonly docsDir: string;
+      readonly title?: string;
+    }
+  | {
+      readonly registry: WorkspaceRegistry;
+      readonly title?: string;
+    };
 
 export interface ViewerServer {
   /** Binds to 127.0.0.1; pass 0 for an ephemeral port. */
@@ -51,13 +59,21 @@ export interface ViewerServer {
 }
 
 export function createViewerServer(options: ViewerServerOptions): ViewerServer {
-  const { service } = options;
-  const docsDir = path.resolve(options.docsDir);
+  const registry: WorkspaceRegistry =
+    "registry" in options
+      ? options.registry
+      : singleProjectRegistry({
+          id: "default" as ProjectId,
+          name: path.basename(path.resolve(options.docsDir)) || "default",
+          location: path.resolve(options.docsDir),
+          service: options.service,
+          watchDir: path.resolve(options.docsDir),
+        });
   const title = options.title ?? "Context Atlas";
   const clients = new Set<ServerResponse>();
+  const watchers = new Map<string, FSWatcher>();
   let version = 0;
   let watching = false;
-  let watcher: FSWatcher | undefined;
   let debounce: NodeJS.Timeout | undefined;
   let heartbeat: NodeJS.Timeout | undefined;
 
@@ -68,43 +84,99 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
     }
   };
 
-  const onFileChange = () => {
+  const onFileChange = (projectId?: ProjectId) => {
     clearTimeout(debounce);
     debounce = setTimeout(() => {
       version += 1;
-      broadcast("change", { version });
+      const includeProject = projectId !== undefined && (registry.isMultiProject || projectId !== "default");
+      broadcast("change", includeProject ? { version, projectId } : { version });
     }, CHANGE_DEBOUNCE_MS);
+  };
+
+  const attachWatcher = (entry: ProjectEntry) => {
+    if (entry.watchDir === undefined || watchers.has(entry.id) || !existsSync(entry.watchDir)) {
+      return;
+    }
+    try {
+      const watcher = watch(entry.watchDir, { persistent: false }, () => onFileChange(entry.id));
+      watchers.set(entry.id, watcher);
+      watching = true;
+      watcher.on("error", () => {
+        watcher.close();
+        watchers.delete(entry.id);
+        watching = watchers.size > 0;
+        if (!watching) {
+          broadcast("watcher_error", { watching: false });
+        }
+      });
+    } catch {
+      // Non-fatal: manual refresh and sync still work.
+    }
+  };
+
+  const resolveProject = (params: URLSearchParams): Result<ProjectEntry> => {
+    const raw = params.get("project");
+    if (raw === null || raw === "") {
+      return registry.resolve();
+    }
+    const parsed = parseProjectId(raw);
+    return parsed.ok ? registry.resolve(parsed.value) : parsed;
   };
 
   const routes = async (request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> => {
     if (url.pathname === "/") {
+      const projectResult = resolveProject(url.searchParams);
+      const initialMode = parseViewMode(url.searchParams.get("mode"));
+      const initialTab = parseDetailTab(url.searchParams.get("tab"));
+      const projects = registry.listProjects();
+
+      if (!projectResult.ok) {
+        const fallback = registry.resolve();
+        const fallbackProject = fallback.ok ? fallback.value : undefined;
+        const page = renderViewerPage({
+          title,
+          docsDir: fallbackProject?.location ?? "",
+          initialMode,
+          initialTab,
+          projects,
+          ...(fallbackProject !== undefined ? { activeProject: fallbackProject } : {}),
+          error: projectResult.error,
+        });
+        send(response, STATUS_BY_KIND[projectResult.error.kind], "text/html; charset=utf-8", page, {
+          "content-security-policy": PAGE_CSP,
+        });
+        return;
+      }
+
+      const project = projectResult.value;
       const rawDoc = url.searchParams.get("doc");
       const parsedDoc = rawDoc !== null && rawDoc !== "" ? parseDocumentId(rawDoc) : undefined;
       const selectedId = parsedDoc !== undefined && parsedDoc.ok ? parsedDoc.value : undefined;
       const rawEntity = url.searchParams.get("entity")?.trim();
       const selectedEntity = rawEntity !== undefined && rawEntity !== "" && rawEntity.length <= 120 ? rawEntity : undefined;
-      const initialMode = parseViewMode(url.searchParams.get("mode"));
-      const initialTab = parseDetailTab(url.searchParams.get("tab"));
 
-      let atlas = await service.getAtlas({
+      let atlas = await project.service.getAtlas({
         limit: LIMIT_MAX,
         title,
         ...(selectedId !== undefined ? { selectedId } : {}),
         ...(selectedEntity !== undefined ? { selectedEntity } : {}),
       });
       if (!atlas.ok && atlas.error.kind === "not_found" && selectedId !== undefined) {
-        atlas = await service.getAtlas({
+        atlas = await project.service.getAtlas({
           limit: LIMIT_MAX,
           title,
           ...(selectedEntity !== undefined ? { selectedEntity } : {}),
         });
       }
+      attachWatcher(project);
 
       const page = renderViewerPage({
         title,
-        docsDir,
+        docsDir: project.location,
         initialMode,
         initialTab,
+        projects,
+        activeProject: project,
         ...(atlas.ok ? { snapshot: atlas.value, warnings: atlas.value.warnings } : { error: atlas.error }),
       });
       send(response, atlas.ok ? 200 : STATUS_BY_KIND[atlas.error.kind], "text/html; charset=utf-8", page, {
@@ -114,6 +186,42 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
     }
     if (url.pathname === "/api/health") {
       sendJson(response, 200, { status: "ok", version });
+      return;
+    }
+    if (url.pathname === "/api/projects") {
+      sendJson(response, 200, {
+        defaultProjectId: registry.defaultProjectId,
+        projects: registry.listProjects(),
+      });
+      return;
+    }
+    const syncMatch = SYNC_ROUTE.exec(url.pathname);
+    if (syncMatch !== null && request.method === "POST") {
+      if (!isAllowedOrigin(request.headers.origin, request.headers.host)) {
+        sendJson(response, 403, { error: { kind: "forbidden", message: "Cross-origin requests are not allowed." } });
+        return;
+      }
+      let rawId: string;
+      try {
+        rawId = decodeURIComponent(syncMatch[1] ?? "");
+      } catch {
+        sendJson(response, 400, { error: { kind: "validation_error", message: "Malformed project id.", issues: [] } });
+        return;
+      }
+      const parsedProjectId = parseProjectId(rawId);
+      if (!parsedProjectId.ok) {
+        sendResult(response, parsedProjectId);
+        return;
+      }
+      const outcome = await registry.syncProject(parsedProjectId.value);
+      if (outcome.ok) {
+        const entry = registry.resolve(parsedProjectId.value);
+        if (entry.ok) {
+          attachWatcher(entry.value);
+        }
+        onFileChange(parsedProjectId.value);
+      }
+      sendResult(response, outcome);
       return;
     }
     if (url.pathname === "/api/events") {
@@ -129,21 +237,41 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       return;
     }
     if (url.pathname === "/api/atlas") {
+      const projectResult = resolveProject(url.searchParams);
+      if (!projectResult.ok) {
+        sendResult(response, projectResult);
+        return;
+      }
       const parsed = parseGetAtlasInput(atlasQueryInput(url.searchParams));
-      sendResult(response, parsed.ok ? await service.getAtlas(parsed.value) : parsed);
+      const result = parsed.ok ? await projectResult.value.service.getAtlas(parsed.value) : parsed;
+      attachWatcher(projectResult.value);
+      sendResult(response, result);
       return;
     }
     if (url.pathname === "/api/documents") {
+      const projectResult = resolveProject(url.searchParams);
+      if (!projectResult.ok) {
+        sendResult(response, projectResult);
+        return;
+      }
       if (request.method === "POST") {
-        await handlePostDocument(request, response, service, onFileChange);
+        await handlePostDocument(request, response, projectResult.value.service, () =>
+          onFileChange(projectResult.value.id),
+        );
+        attachWatcher(projectResult.value);
         return;
       }
       const query = parseDocumentQueryInput(queryInput(url.searchParams));
-      sendResult(response, query.ok ? await service.listDocuments(query.value) : query);
+      sendResult(response, query.ok ? await projectResult.value.service.listDocuments(query.value) : query);
       return;
     }
     const match = /^\/api\/documents\/([^/]+)$/.exec(url.pathname);
     if (match !== null) {
+      const projectResult = resolveProject(url.searchParams);
+      if (!projectResult.ok) {
+        sendResult(response, projectResult);
+        return;
+      }
       let rawId: string;
       try {
         rawId = decodeURIComponent(match[1] ?? "");
@@ -152,7 +280,7 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
         return;
       }
       const parsedId = parseDocumentId(rawId);
-      sendResult(response, parsedId.ok ? await service.getDocumentView(parsedId.value) : parsedId);
+      sendResult(response, parsedId.ok ? await projectResult.value.service.getDocumentView(parsedId.value) : parsedId);
       return;
     }
     if (url.pathname === "/favicon.ico") {
@@ -168,15 +296,18 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
       return;
     }
     const url = new URL(request.url ?? "/", "http://localhost");
-    const allowsPost = url.pathname === "/api/documents";
+    const isSyncPost = SYNC_ROUTE.test(url.pathname);
+    const allowsPost = url.pathname === "/api/documents" || isSyncPost;
     const allowedMethod =
-      request.method === "GET" || request.method === "HEAD" || (allowsPost && request.method === "POST");
+      (isSyncPost && request.method === "POST") ||
+      (!isSyncPost && (request.method === "GET" || request.method === "HEAD" || (allowsPost && request.method === "POST")));
     if (!allowedMethod) {
+      const allowHeader = isSyncPost ? "POST" : allowsPost ? "GET, HEAD, POST" : "GET, HEAD";
       sendJson(
         response,
         405,
-        { error: { kind: "method_not_allowed", message: allowsPost ? "Only GET and POST are supported." : "Only GET is supported." } },
-        { allow: allowsPost ? "GET, HEAD, POST" : "GET, HEAD" },
+        { error: { kind: "method_not_allowed", message: `Allowed methods: ${allowHeader}.` } },
+        { allow: allowHeader },
       );
       return;
     }
@@ -191,14 +322,14 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
 
   return {
     async listen(port = 0) {
-      await mkdir(docsDir, { recursive: true });
-      watcher = watch(docsDir, { persistent: false }, onFileChange);
-      watching = true;
-      watcher.on("error", () => {
-        watching = false;
-        watcher?.close();
-        broadcast("watcher_error", { watching: false });
-      });
+      for (const entry of registry.listEntries()) {
+        if (entry.kind === "local" && entry.watchDir !== undefined) {
+          await mkdir(entry.watchDir, { recursive: true });
+          attachWatcher(entry);
+        } else if (entry.watchDir !== undefined && existsSync(entry.watchDir)) {
+          attachWatcher(entry);
+        }
+      }
       heartbeat = setInterval(() => {
         for (const client of clients) {
           client.write(": ping\n\n");
@@ -219,7 +350,10 @@ export function createViewerServer(options: ViewerServerOptions): ViewerServer {
     async close() {
       clearTimeout(debounce);
       clearInterval(heartbeat);
-      watcher?.close();
+      for (const watcher of watchers.values()) {
+        watcher.close();
+      }
+      watchers.clear();
       for (const client of clients) {
         client.end();
       }

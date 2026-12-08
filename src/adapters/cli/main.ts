@@ -4,15 +4,36 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { ContextService, type UpsertOutcome } from "../../app/context-service.js";
 import {
+  type ProjectEntry,
+  type SyncOutcome,
+  WorkspaceRegistry,
+  singleProjectRegistry,
+} from "../../app/workspace-registry.js";
+import {
   parseDocumentId,
   parseDocumentQueryInput,
   parseRenderViewInput,
   parseUpsertDocumentInput,
 } from "../../contracts/schemas.js";
+import {
+  type ProjectConfig,
+  type ProjectId,
+  type WorkspaceConfig,
+  parseProjectConfig,
+  parseProjectId,
+} from "../../contracts/workspace-schemas.js";
 import { serializeDocumentMarkdown } from "../../domain/markdown.js";
 import type { Clock } from "../../domain/ports.js";
 import type { DocumentWarning, DomainError, Result } from "../../domain/types.js";
+import {
+  defaultConfigPath,
+  detectProjectForCwd,
+  loadWorkspaceConfig,
+  resolveGitCacheDir,
+  saveWorkspaceConfig,
+} from "../config/workspace-config.js";
 import { FileDocumentRepository } from "../fs/file-document-repository.js";
+import { GitDocumentRepository } from "../git/git-document-repository.js";
 import { createViewerServer, type ViewerServer } from "../http/viewer-server.js";
 import { serveMcpOverStdio, type ViewerEndpoint } from "../mcp/server.js";
 
@@ -33,14 +54,21 @@ Commands:
                       [--query q] [--category c] [--status s] [--tag t]... [--limit n] [--json]
   serve               Start the live local viewer on 127.0.0.1   [--port n] (default ${DEFAULT_PORT}, 0 = random)
   mcp                 Run the MCP server over stdio (auto-starts local viewer on context_get_atlas; [--port n], default 0)
+  projects [action]   Manage multi-project config (list | add-local | add-git | remove <id> | sync [<id>])
+                      add-local: --id <id> --name <name> --dir <path> [--default]
+                      add-git:   --id <id> --name <name> --repo <url> [--branch ref] [--subdir path] [--auto-push] [--cache-dir path] [--default]
 
 Options:
-  --dir <path>        Documents directory (default: $CONTEXT_MANAGER_DIR or ./${DEFAULT_DIR})
+  --dir <path>        Single documents directory (bypasses workspace config unless --config is set)
+  --config <path>     Workspace config JSON (default: $CONTEXT_MANAGER_CONFIG or ~/.config/context-manager/config.json)
+  --project <id>      Target project id from workspace config
   -h, --help          Show this help
 `;
 
 const OPTIONS = {
   dir: { type: "string" },
+  config: { type: "string" },
+  project: { type: "string" },
   json: { type: "boolean" },
   query: { type: "string", short: "q" },
   category: { type: "string" },
@@ -48,6 +76,13 @@ const OPTIONS = {
   tag: { type: "string", multiple: true },
   limit: { type: "string" },
   id: { type: "string" },
+  name: { type: "string" },
+  repo: { type: "string" },
+  branch: { type: "string" },
+  subdir: { type: "string" },
+  "cache-dir": { type: "string" },
+  "auto-push": { type: "boolean" },
+  default: { type: "boolean" },
   title: { type: "string" },
   summary: { type: "string" },
   body: { type: "string" },
@@ -80,27 +115,34 @@ async function main(argv: readonly string[]): Promise<number> {
     return command === undefined && values.help !== true ? 2 : 0;
   }
 
-  const docsDir = path.resolve(values.dir ?? process.env.CONTEXT_MANAGER_DIR ?? DEFAULT_DIR);
-  const service = new ContextService({ repository: new FileDocumentRepository(docsDir), clock: systemClock });
-
   try {
+    if (command === "projects") {
+      return await handleProjectsCommand(rest, values);
+    }
+
+    const resolved = await buildRuntimeRegistry(values);
+    if (!resolved.ok) {
+      return failure(resolved.error);
+    }
+    const { registry, activeEntry } = resolved.value;
+
     switch (command) {
       case "init":
-        return await init(service, docsDir);
+        return await init(activeEntry.service, activeEntry.watchDir ?? activeEntry.location);
       case "list":
-        return await list(service, values);
+        return await list(activeEntry.service, values);
       case "get":
-        return await get(service, requireId(rest, "get"), values);
+        return await get(activeEntry.service, requireId(rest, "get"), values);
       case "upsert":
-        return await upsert(service, values);
+        return await upsert(activeEntry.service, values);
       case "delete":
-        return await remove(service, requireId(rest, "delete"));
+        return await remove(activeEntry.service, requireId(rest, "delete"));
       case "render-html":
-        return await renderHtml(service, values);
+        return await renderHtml(activeEntry.service, values);
       case "serve":
-        return await serve(service, docsDir, values);
+        return await serve(registry, values);
       case "mcp":
-        return await runMcp(service, docsDir, values);
+        return await runMcp(registry, values);
       default:
         throw new UsageError(`Unknown command "${command}".`);
     }
@@ -110,6 +152,284 @@ async function main(argv: readonly string[]): Promise<number> {
     }
     throw error;
   }
+}
+
+async function buildRuntimeRegistry(
+  values: Values,
+): Promise<Result<{ readonly registry: WorkspaceRegistry; readonly activeEntry: ProjectEntry }>> {
+  const useSingleDir = values.dir !== undefined && values.config === undefined;
+  const envDir = process.env.CONTEXT_MANAGER_DIR;
+
+  if (!useSingleDir && (values.config !== undefined || envDir === undefined || envDir.trim() === "")) {
+    const loaded = await loadWorkspaceConfig(values.config);
+    if (!loaded.ok) {
+      return loaded;
+    }
+    if (loaded.value !== null && loaded.value.config.projects.length > 0) {
+      const { config } = loaded.value;
+      const registry = await instantiateWorkspaceRegistry(config, values.project);
+      if (!registry.ok) {
+        return registry;
+      }
+      const active = registry.value.resolve();
+      if (!active.ok) {
+        return active;
+      }
+      return { ok: true, value: { registry: registry.value, activeEntry: active.value } };
+    }
+  }
+
+  if (values.project !== undefined) {
+    return {
+      ok: false,
+      error: {
+        kind: "not_found",
+        id: values.project,
+        message: `Project "${values.project}" cannot be resolved because no workspace config with projects was loaded.`,
+      },
+    };
+  }
+
+  const docsDir = path.resolve(values.dir ?? envDir ?? DEFAULT_DIR);
+  const service = new ContextService({ repository: new FileDocumentRepository(docsDir), clock: systemClock });
+  const registry = singleProjectRegistry({
+    id: "default" as ProjectId,
+    name: path.basename(docsDir) || "default",
+    location: docsDir,
+    service,
+    watchDir: docsDir,
+  });
+  const active = registry.resolve();
+  if (!active.ok) {
+    return active;
+  }
+  return { ok: true, value: { registry, activeEntry: active.value } };
+}
+
+async function instantiateWorkspaceRegistry(
+  config: WorkspaceConfig,
+  explicitProject?: string,
+): Promise<Result<WorkspaceRegistry>> {
+  let preferredProjectId: ProjectId | undefined;
+  if (explicitProject !== undefined) {
+    const parsed = parseProjectId(explicitProject);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    preferredProjectId = parsed.value;
+  } else {
+    const detected = await detectProjectForCwd(config, process.cwd());
+    preferredProjectId = detected ?? config.defaultProject;
+  }
+
+  const entries: ProjectEntry[] = config.projects.map((project) => createProjectEntry(project));
+  const registry = new WorkspaceRegistry({
+    projects: entries,
+    ...(preferredProjectId !== undefined ? { defaultProjectId: preferredProjectId } : {}),
+  });
+
+  if (explicitProject !== undefined) {
+    const check = registry.resolve(preferredProjectId);
+    if (!check.ok) {
+      return check;
+    }
+  }
+  return { ok: true, value: registry };
+}
+
+function createProjectEntry(project: ProjectConfig): ProjectEntry {
+  if (project.type === "local") {
+    const dir = path.resolve(project.dir);
+    return {
+      id: project.id,
+      name: project.name,
+      kind: "local",
+      location: dir,
+      syncable: false,
+      watchDir: dir,
+      service: new ContextService({ repository: new FileDocumentRepository(dir), clock: systemClock }),
+    };
+  }
+
+  const cacheDir = resolveGitCacheDir(project);
+  const docsDir = path.resolve(cacheDir, project.subdir ?? DEFAULT_DIR);
+  const gitRepo = new GitDocumentRepository({
+    projectId: project.id,
+    repo: project.repo,
+    ...(project.branch !== undefined ? { branch: project.branch } : {}),
+    ...(project.subdir !== undefined ? { subdir: project.subdir } : {}),
+    cacheDir,
+    ...(project.autoPush !== undefined ? { autoPush: project.autoPush } : {}),
+    innerRepository: new FileDocumentRepository(docsDir),
+    clock: systemClock,
+  });
+  const locationSuffix = project.subdir !== undefined ? ` (${project.subdir})` : "";
+  return {
+    id: project.id,
+    name: project.name,
+    kind: "git",
+    location: `${project.repo}${locationSuffix}`,
+    syncable: true,
+    ...(project.autoPush !== undefined ? { autoPush: project.autoPush } : {}),
+    ...(project.branch !== undefined ? { branch: project.branch } : {}),
+    watchDir: gitRepo.docsDir,
+    service: new ContextService({ repository: gitRepo, clock: systemClock }),
+    sync: () => gitRepo.sync(),
+  };
+}
+
+async function handleProjectsCommand(rest: readonly string[], values: Values): Promise<number> {
+  const [action = "list", ...actionArgs] = rest;
+  const configPath = values.config ?? defaultConfigPath();
+
+  if (action === "list") {
+    const loaded = await loadWorkspaceConfig(values.config);
+    if (!loaded.ok) {
+      return failure(loaded.error);
+    }
+    const config: WorkspaceConfig = loaded.value?.config ?? { projects: [] };
+    if (values.json === true) {
+      process.stdout.write(`${JSON.stringify({ configPath: loaded.value?.path ?? configPath, ...config }, null, 2)}\n`);
+      return 0;
+    }
+    if (config.projects.length === 0) {
+      process.stdout.write(`No projects configured (${configPath}).\n`);
+      return 0;
+    }
+    const width = Math.max(2, ...config.projects.map((p) => p.id.length));
+    const lines = config.projects.map((p) => {
+      const mark = config.defaultProject === p.id ? "*" : " ";
+      const target = p.type === "local" ? p.dir : `${p.repo}${p.subdir ? ` (${p.subdir})` : ""}`;
+      return `${mark} ${p.id.padEnd(width)}  ${p.type.padEnd(5)}  ${p.name}  -> ${target}`;
+    });
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return 0;
+  }
+
+  if (action === "add-local" || action === "add-git") {
+    const loaded = await loadWorkspaceConfig(values.config);
+    const current: WorkspaceConfig = loaded.ok && loaded.value !== null ? loaded.value.config : { projects: [] };
+    if (!loaded.ok && loaded.error.kind !== "not_found") {
+      return failure(loaded.error);
+    }
+
+    const rawProject: Record<string, unknown> =
+      action === "add-local"
+        ? {
+            id: values.id,
+            name: values.name ?? values.id,
+            type: "local",
+            dir: values.dir !== undefined ? path.resolve(values.dir) : undefined,
+          }
+        : {
+            id: values.id,
+            name: values.name ?? values.id,
+            type: "git",
+            repo: values.repo,
+            ...(values.branch !== undefined ? { branch: values.branch } : {}),
+            ...(values.subdir !== undefined ? { subdir: values.subdir } : {}),
+            ...(values["auto-push"] === true ? { autoPush: true } : {}),
+            ...(values["cache-dir"] !== undefined ? { cacheDir: path.resolve(values["cache-dir"]) } : {}),
+          };
+
+    const parsedProject = parseProjectConfig(rawProject);
+    if (!parsedProject.ok) {
+      return failure(parsedProject.error);
+    }
+    const nextProjects = [...current.projects.filter((p) => p.id !== parsedProject.value.id), parsedProject.value];
+    const nextDefault = values.default === true ? parsedProject.value.id : current.defaultProject ?? parsedProject.value.id;
+    const saved = await saveWorkspaceConfig({ defaultProject: nextDefault, projects: nextProjects }, values.config);
+    if (!saved.ok) {
+      return failure(saved.error);
+    }
+    if (values.json === true) {
+      process.stdout.write(`${JSON.stringify({ configPath: saved.value, project: parsedProject.value, defaultProject: nextDefault }, null, 2)}\n`);
+    } else {
+      process.stdout.write(`Saved project "${parsedProject.value.id}" (${parsedProject.value.type}) in ${saved.value}\n`);
+    }
+    return 0;
+  }
+
+  if (action === "remove") {
+    const idArg = requireId(actionArgs, "projects remove");
+    const parsedId = parseProjectId(idArg);
+    if (!parsedId.ok) {
+      return failure(parsedId.error);
+    }
+    const loaded = await loadWorkspaceConfig(values.config);
+    if (!loaded.ok) {
+      return failure(loaded.error);
+    }
+    if (loaded.value === null) {
+      return failure({ kind: "not_found", id: parsedId.value, message: `Project "${parsedId.value}" was not found.` });
+    }
+    const existing = loaded.value.config.projects;
+    const remaining = existing.filter((p) => p.id !== parsedId.value);
+    if (remaining.length === existing.length) {
+      return failure({ kind: "not_found", id: parsedId.value, message: `Project "${parsedId.value}" was not found.` });
+    }
+    const nextDefault =
+      loaded.value.config.defaultProject === parsedId.value ? remaining[0]?.id : loaded.value.config.defaultProject;
+    const nextConfig: WorkspaceConfig = {
+      ...(nextDefault !== undefined ? { defaultProject: nextDefault } : {}),
+      projects: remaining,
+    };
+    const saved = await saveWorkspaceConfig(nextConfig, values.config);
+    if (!saved.ok) {
+      return failure(saved.error);
+    }
+    process.stdout.write(
+      values.json === true
+        ? `${JSON.stringify({ configPath: saved.value, removed: parsedId.value }, null, 2)}\n`
+        : `Removed project "${parsedId.value}" from ${saved.value}\n`,
+    );
+    return 0;
+  }
+
+  if (action === "sync") {
+    const loaded = await loadWorkspaceConfig(values.config);
+    if (!loaded.ok) {
+      return failure(loaded.error);
+    }
+    if (loaded.value === null || loaded.value.config.projects.length === 0) {
+      return failure({ kind: "not_found", id: "config", message: `No projects configured in ${configPath}.` });
+    }
+    const registryRes = await instantiateWorkspaceRegistry(loaded.value.config, actionArgs[0] ?? values.project);
+    if (!registryRes.ok) {
+      return failure(registryRes.error);
+    }
+    const registry = registryRes.value;
+    const targets =
+      actionArgs[0] !== undefined || values.project !== undefined
+        ? [registry.defaultProjectId]
+        : registry
+            .listEntries()
+            .filter((entry) => entry.syncable)
+            .map((entry) => entry.id);
+
+    const outcomes: SyncOutcome[] = [];
+    for (const id of targets) {
+      const outcome = await registry.syncProject(id);
+      if (!outcome.ok) {
+        return failure(outcome.error);
+      }
+      outcomes.push(outcome.value);
+    }
+    if (values.json === true) {
+      process.stdout.write(`${JSON.stringify({ synced: outcomes }, null, 2)}\n`);
+    } else if (outcomes.length === 0) {
+      process.stdout.write("No syncable (git) projects configured.\n");
+    } else {
+      for (const o of outcomes) {
+        process.stdout.write(
+          `Synced ${o.projectId} (${o.branch} @ ${o.commit.slice(0, 7)}) — ${o.updated ? "updated" : "up to date"}\n`,
+        );
+      }
+    }
+    return 0;
+  }
+
+  throw new UsageError(`Unknown projects action "${action}". Expected list, add-local, add-git, remove, or sync.`);
 }
 
 async function init(service: ContextService, docsDir: string): Promise<number> {
@@ -252,14 +572,19 @@ async function renderHtml(service: ContextService, values: Values): Promise<numb
   return 0;
 }
 
-async function serve(service: ContextService, docsDir: string, values: Values): Promise<number> {
+async function serve(registry: WorkspaceRegistry, values: Values): Promise<number> {
   const port = values.port === undefined ? DEFAULT_PORT : Number(values.port);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
     throw new UsageError(`Invalid port "${values.port}".`);
   }
-  const viewer = createViewerServer({ service, docsDir });
+  const viewer = createViewerServer({ registry });
   const { url } = await viewer.listen(port);
-  process.stdout.write(`Viewer running at ${url} (watching ${docsDir})\n`);
+  const projects = registry.listProjects();
+  const label =
+    projects.length === 1
+      ? `watching ${projects[0]!.location}`
+      : `${projects.length} projects (default: ${registry.defaultProjectId})`;
+  process.stdout.write(`Viewer running at ${url} (${label})\n`);
   await new Promise<void>((resolve) => {
     const stop = () => {
       void viewer.close().finally(resolve);
@@ -270,7 +595,7 @@ async function serve(service: ContextService, docsDir: string, values: Values): 
   return 0;
 }
 
-async function runMcp(service: ContextService, docsDir: string, values: Values): Promise<number> {
+async function runMcp(registry: WorkspaceRegistry, values: Values): Promise<number> {
   const requestedPort = values.port === undefined ? 0 : Number(values.port);
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535) {
     throw new UsageError(`Invalid port "${values.port}".`);
@@ -282,7 +607,7 @@ async function runMcp(service: ContextService, docsDir: string, values: Values):
     if (starting !== undefined) {
       return starting;
     }
-    const candidate = createViewerServer({ service, docsDir, title: "Context Atlas" });
+    const candidate = createViewerServer({ registry, title: "Context Atlas" });
     starting = (async () => {
       try {
         const endpoint = await candidate.listen(requestedPort);
@@ -322,7 +647,7 @@ async function runMcp(service: ContextService, docsDir: string, values: Values):
   process.once("SIGINT", closeViewer);
   process.once("SIGTERM", closeViewer);
 
-  await serveMcpOverStdio(service, { ensureViewer });
+  await serveMcpOverStdio(registry, { ensureViewer });
   return 0;
 }
 
@@ -339,7 +664,7 @@ function queryInput(values: Values): Record<string, unknown> {
 function requireId(rest: readonly string[], command: string): string {
   const [id, ...extra] = rest;
   if (id === undefined || extra.length > 0) {
-    throw new UsageError(`"${command}" takes exactly one document id.`);
+    throw new UsageError(`"${command}" takes exactly one id.`);
   }
   return id;
 }

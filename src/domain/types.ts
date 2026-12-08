@@ -176,8 +176,8 @@ export function err<E>(error: E): Result<never, E> {
   return { ok: false, error };
 }
 
-export function notFound(id: string): DomainError {
-  return { kind: "not_found", message: `Document "${id}" was not found.`, id };
+export function notFound(id: string, message = `Document "${id}" was not found.`): DomainError {
+  return { kind: "not_found", message, id };
 }
 
 export function validationError(message: string, issues: readonly ValidationIssue[] = []): DomainError {

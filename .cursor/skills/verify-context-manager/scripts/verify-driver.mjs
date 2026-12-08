@@ -675,7 +675,7 @@ async function cmdMcp(flags) {
 
     report = {
       ok:
-        tools.length === 6 &&
+        tools.length === 8 &&
         listed.total >= 0 &&
         (first.entities?.length ?? 0) >= 0 &&
         first.viewer?.port > 0 &&
